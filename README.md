@@ -27,8 +27,8 @@ Needs Apple's Command Line Tools. Nothing else.
 
     ./build-app.sh --out ~/Applications
 
-The workflow in `.github/workflows/macapp.yml` does the same thing on a macOS
-runner and attaches the zipped app to a release.
+The workflow in `.github/workflows/macapp.yml` does the same thing on GitHub's
+`macos-15` Apple Silicon runner and attaches the zipped app to a release.
 
 ## Requirements
 
