@@ -444,7 +444,12 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = NO;
     panel.allowsMultipleSelection = NO;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    /* allowedContentTypes would need UniformTypeIdentifiers linked in; this API
+     * still works on every macOS this app runs on. */
     panel.allowedFileTypes = @[@"ados"];
+#pragma clang diagnostic pop
     panel.message = @"Choose the Blanket OS system image (.ados)";
     if ([panel runModal] != NSModalResponseOK) return;
     [self installImageAtURL:panel.URL];

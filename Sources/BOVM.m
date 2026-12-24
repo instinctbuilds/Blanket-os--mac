@@ -350,7 +350,9 @@ void BOLog(NSString *format, ...) {
         return NO;
     }
 
-    hv_return_t r = hv_vm_create(HV_VM_DEFAULT);
+    /* hv_vm_options_t is a bit field and 0 is the default set: no options. The
+     * named constant HV_VM_DEFAULT is not visible in the public SDK headers. */
+    hv_return_t r = hv_vm_create(0);
     if (r != HV_SUCCESS) {
         if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorVMCreate
                                             userInfo:@{NSLocalizedDescriptionKey:

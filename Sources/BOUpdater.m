@@ -215,7 +215,6 @@ static NSString *BOSHA256Hex(NSData *data) {
         NSString *imageURLString = manifest[@"image_url"];
         NSString *expected = manifest[@"sha256"];
         id buildValue = manifest[@"build"];
-        NSString *note = manifest[@"note"];
         NSString *version = manifest[@"version"];
         if (![imageURLString isKindOfClass:[NSString class]] || ![expected isKindOfClass:[NSString class]] ||
             ![buildValue respondsToSelector:@selector(longLongValue)]) {
