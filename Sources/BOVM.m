@@ -1,0 +1,820 @@
+/* BOVM.m - Blanket OS guest host on Hypervisor.framework.
+ *
+ * The guest is an ARM64 system image (magic ADOSARM1). The host owns
+ * the RAM image, the canonical 256-byte boot block at 0x10000, the shared
+ * 1024x640 framebuffer, the 256-event input ring, and the initial EL1 state.
+ * Nothing here is Linux, QEMU, virtio or a third-party VM engine: this file is
+ * the whole virtualization layer, on Apple's own Hypervisor.framework.
+ */
+#import "BOVM.h"
+
+#import <Hypervisor/hv.h>
+#import <Hypervisor/hv_vm.h>
+#import <Hypervisor/hv_vcpu.h>
+#import <Hypervisor/hv_vcpu_types.h>
+
+#import <CommonCrypto/CommonDigest.h>
+#import <mach/mach_time.h>
+#import <stddef.h>
+#import <stdlib.h>
+#import <string.h>
+#import <time.h>
+#import <sys/mman.h>
+
+NSString *const BOVMErrorDomain = @"BOVMErrorDomain";
+
+/* ------------------------------------------------------------------ */
+/* The boot contract: the addresses, sizes and formats the Blanket OS    */
+/* image expects its host to provide. These are fixed by the image.      */
+/* ------------------------------------------------------------------ */
+static const uint64_t kBORamBytes            = 0x40000000ULL;
+static const uint64_t kBOBootGPA             = 0x00010000ULL;
+static const uint64_t kBOFramebufferGPA      = 0x02000000ULL;
+static const uint32_t kBOFramebufferWidth    = 1024u;
+static const uint32_t kBOFramebufferHeight   = 640u;
+static const uint32_t kBOFramebufferStride   = 4096u;
+static const uint64_t kBOFramebufferBytes    = 2621440ULL;
+static const uint32_t kBOFramebufferBGRX32   = 1u;
+static const uint64_t kBOInputControlGPA     = 0x00030000ULL;
+static const uint64_t kBOInputEventsGPA      = 0x00031000ULL;
+static const uint32_t kBOInputCapacity       = 256u;
+static const uint32_t kBOEventBytes          = 8u;
+static const uint32_t kBOInputActive         = 1u;
+static const uint64_t kBOStackGPA            = 0x09000000ULL;
+static const uint64_t kBOStackBytes          = 0x00010000ULL;
+static const uint32_t kBOArchitecture        = 0xaa64u;
+static const uint32_t kBOInitialPSTATE       = 0x3c5u;
+static const uint64_t kBOKernelLoadGPA       = 0x08000000ULL;
+static const uint64_t kBOMaxKernelBytes      = 0x01000000ULL;
+static const uint32_t kBOImageHeaderBytes    = 64u;
+static const uint32_t kBOImageABIVersion     = 1u;
+static const uint64_t kBOImageArchTag        = 0xaa64ULL;
+static const uint64_t kBORandomCap           = 0x00000001ULL;
+
+/* The guest calls this host answers. */
+static const uint16_t kBOHVCPutchar   = 0xad00u;
+static const uint16_t kBOHVCYield     = 0xad01u;
+static const uint16_t kBOHVCStop      = 0xad02u;
+static const uint16_t kBOHVCGetRandom = 0xad03u;
+static const uint16_t kBOHVCHandback  = 0xad04u;
+static const uint16_t kBOHVCLoad      = 0xad05u;
+
+/* Input event types. */
+static const uint16_t kBOEvSyn      = 0u;
+static const uint16_t kBOEvKey      = 1u;
+static const uint16_t kBOEvAbs      = 3u;
+static const uint16_t kBOAbsX       = 0u;
+static const uint16_t kBOAbsY       = 1u;
+static const uint16_t kBOButtonLeft = 0x110u;
+
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t  magic[8];
+    uint32_t version;
+    uint32_t header_bytes;
+    uint64_t file_bytes;
+    uint64_t memory_bytes;
+    uint64_t entry_offset;
+    uint64_t load_gpa;
+    uint64_t reserved[2];
+} BOImageHeader;
+
+typedef struct {
+    uint8_t  magic[8];
+    uint32_t version;
+    uint32_t structure_bytes;
+    uint64_t ram_bytes;
+    uint64_t kernel_gpa;
+    uint64_t kernel_memory_bytes;
+    uint64_t entry_pc;
+    uint64_t reserved_platform[2];
+    uint64_t stack_gpa;
+    uint64_t stack_bytes;
+    uint64_t framebuffer_gpa;
+    uint64_t framebuffer_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t pixel_format;
+    uint64_t input_control_gpa;
+    uint64_t input_events_gpa;
+    uint32_t input_capacity;
+    uint32_t input_event_bytes;
+    uint64_t input_generation;
+    uint32_t architecture;
+    uint32_t initial_pstate;
+    uint64_t reserved[13];
+} BOBootInfo;
+
+typedef struct {
+    uint16_t type;
+    uint16_t code;
+    int32_t  value;
+} BOEvent;
+
+typedef struct {
+    uint32_t producer;
+    uint32_t consumer;
+    uint64_t generation;
+    uint32_t capacity;
+    uint32_t event_bytes;
+    uint32_t guest_ready;
+    uint32_t host_status;
+    uint64_t reserved[4];
+} BOInputControl;
+#pragma pack(pop)
+
+/* Compile-time proof that the structures above are the ABI's sizes and that the
+ * fields the guest's boot checks read sit at the offsets it asserts. If the
+ * contract ever moves, this build stops here instead of booting a wrong block. */
+_Static_assert(sizeof(BOImageHeader) == 64, "image header must be 64 bytes");
+_Static_assert(sizeof(BOBootInfo) == 256, "boot info must be 256 bytes");
+_Static_assert(offsetof(BOBootInfo, input_generation) == 136, "boot info input_generation offset");
+_Static_assert(offsetof(BOBootInfo, architecture) == 144, "boot info architecture offset");
+_Static_assert(sizeof(BOInputControl) == 64, "input control must be 64 bytes");
+_Static_assert(offsetof(BOInputControl, guest_ready) == 24, "ring guest_ready offset");
+_Static_assert(sizeof(BOEvent) == 8, "event must be 8 bytes");
+
+/* ------------------------------------------------------------------ */
+/* Logging                                                            */
+/* ------------------------------------------------------------------ */
+NSString *BOHostLogPath(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs"];
+    return [dir stringByAppendingPathComponent:@"BlanketOS-host.log"];
+}
+NSString *BOGuestLogPath(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs"];
+    return [dir stringByAppendingPathComponent:@"BlanketOS-guest.log"];
+}
+
+static void BOAppendToFile(NSString *path, NSString *line) {
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (data == nil) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES
+                   attributes:nil
+                        error:NULL];
+    if (![fm fileExistsAtPath:path]) {
+        [fm createFileAtPath:path contents:data attributes:nil];
+        return;
+    }
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (fh == nil) return;
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:data];
+    } @catch (NSException *e) {
+        (void)e;
+    }
+    [fh closeFile];
+}
+
+void BOLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *body = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    static NSDateFormatter *fmt = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fmt = [[NSDateFormatter alloc] init];
+        [fmt setDateFormat:@"yyyy-MM-dd HH:mm:ss.SSS"];
+    });
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [fmt stringFromDate:[NSDate date]], body];
+    fputs([line UTF8String], stderr);
+    BOAppendToFile(BOHostLogPath(), line);
+}
+
+@interface BOVM () {
+    uint8_t *_ram;
+    size_t   _ramSize;
+    hv_vcpu_t _vcpu;
+    hv_vcpu_exit_t *_exitInfo;
+    BOOL _started;
+    BOOL _stopRequested;
+    BOOL _running;
+    NSLock *_inputLock;
+    NSLock *_frameLock;
+    uint8_t *_snapshot;
+    NSMutableData *_console;
+    NSMutableArray *_pendingFrames; /* NSData each holding 1..n BOEvent */
+    int32_t _pointerX;
+    int32_t _pointerY;
+    BOOL _pointerDirty;
+    uint64_t _lastTickMach;
+    NSString *_imagePath;
+    NSString *_imageSHA256;
+    uint64_t _imageMemoryBytes;
+    uint64_t _imageEntryPC;
+    uint32_t _generation;
+    NSThread *_refreshThread;
+    NSData  *_bodyData;
+    NSUInteger _bodyBytes;
+}
+@end
+
+@implementation BOVM
+
+- (instancetype)initWithImagePath:(NSString *)path error:(NSError **)error {
+    self = [super init];
+    if (self == nil) return nil;
+    _width = kBOFramebufferWidth;
+    _height = kBOFramebufferHeight;
+    _imagePath = [path copy];
+    _inputLock = [[NSLock alloc] init];
+    _frameLock = [[NSLock alloc] init];
+    _pendingFrames = [NSMutableArray array];
+    _console = [[NSMutableData alloc] init];
+    _generation = 1;
+    if (![self loadImageWithError:error]) return nil;
+    return self;
+}
+
+- (NSString *)imagePath { return _imagePath; }
+- (NSString *)imageSHA256 { return _imageSHA256; }
+- (uint64_t)imageMemoryBytes { return _imageMemoryBytes; }
+- (uint64_t)imageEntryPC { return _imageEntryPC; }
+
+- (BOOL)loadImageWithError:(NSError **)error {
+    NSData *data = [NSData dataWithContentsOfFile:_imagePath options:0 error:error];
+    if (data == nil) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageMissing
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"No guest image at %@", _imagePath]}];
+        return NO;
+    }
+    if (data.length < kBOImageHeaderBytes + 4) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageTooSmall
+                                            userInfo:@{NSLocalizedDescriptionKey:@"Guest image is shorter than its header."}];
+        return NO;
+    }
+    BOImageHeader h;
+    memcpy(&h, data.bytes, sizeof(h));
+    if (memcmp(h.magic, "ADOSARM1", 8) != 0) {
+        char got[9];
+        memcpy(got, h.magic, 8);
+        got[8] = 0;
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageMagic
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Guest image magic is '%s', not ADOSARM1. This is not an ARM64 Blanket OS image.", got]}];
+        return NO;
+    }
+    if (h.version != kBOImageABIVersion) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageVersion
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Guest image ABI version %u, expected %u.", h.version, kBOImageABIVersion]}];
+        return NO;
+    }
+    if (h.header_bytes != kBOImageHeaderBytes) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageHeaderBytes
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Guest image header_bytes %u, expected %u.", h.header_bytes, kBOImageHeaderBytes]}];
+        return NO;
+    }
+    if (h.file_bytes != (uint64_t)data.length) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageFileBytes
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Guest image says %llu bytes, file is %llu.", h.file_bytes, (unsigned long long)data.length]}];
+        return NO;
+    }
+    if (h.load_gpa != kBOKernelLoadGPA) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageLoadGPA
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Guest image load address 0x%llx, expected 0x%llx.", h.load_gpa, kBOKernelLoadGPA]}];
+        return NO;
+    }
+    if (h.reserved[0] != kBOImageArchTag) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageArchitecture
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Guest image architecture tag 0x%llx, expected 0x%llx.", h.reserved[0], kBOImageArchTag]}];
+        return NO;
+    }
+    if (h.reserved[1] != 0) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageReserved
+                                            userInfo:@{NSLocalizedDescriptionKey:@"Guest image header reserved[1] is not zero."}];
+        return NO;
+    }
+    if (h.memory_bytes < h.file_bytes - kBOImageHeaderBytes ||
+        h.memory_bytes > kBOMaxKernelBytes ||
+        h.memory_bytes > kBORamBytes - kBOKernelLoadGPA) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageMemoryBytes
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Guest image memory_bytes 0x%llx is outside the kernel window (max 0x%llx).", h.memory_bytes, kBOMaxKernelBytes]}];
+        return NO;
+    }
+    if (h.entry_offset >= h.file_bytes - kBOImageHeaderBytes || (h.entry_offset % 4) != 0) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorImageEntry
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Guest image entry offset 0x%llx is not a 4-byte aligned offset inside the body.", h.entry_offset]}];
+        return NO;
+    }
+    _imageMemoryBytes = h.memory_bytes;
+    _imageEntryPC = h.load_gpa + h.entry_offset;
+
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    _imageSHA256 = [hex copy];
+
+    _bodyBytes = data.length - kBOImageHeaderBytes;
+    _bodyData = [data subdataWithRange:NSMakeRange(kBOImageHeaderBytes, data.length - kBOImageHeaderBytes)];
+    return YES;
+}
+
+- (BOOL)startWithError:(NSError **)error {
+    if (_started) return YES;
+
+    _ramSize = (size_t)kBORamBytes;
+    _ram = mmap(NULL, _ramSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (_ram == MAP_FAILED || _ram == NULL) {
+        _ram = NULL;
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorMemoryAlloc
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Could not reserve %llu MiB of guest RAM.", kBORamBytes / (1024ULL * 1024ULL)]}];
+        return NO;
+    }
+
+    /* Image body at 0x08000000; everything up to memory_bytes is BSS and must read zero. */
+    memcpy(_ram + kBOKernelLoadGPA, _bodyData.bytes, (size_t)_bodyBytes);
+    memset(_ram + kBOKernelLoadGPA + _bodyBytes, 0, (size_t)(_imageMemoryBytes - _bodyBytes));
+
+    [self authorBootBlock];
+    [self authorInputRing];
+
+    _snapshot = calloc(1, (size_t)kBOFramebufferStride * kBOFramebufferHeight);
+    if (_snapshot == NULL) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorMemoryAlloc
+                                            userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate the framebuffer snapshot."}];
+        return NO;
+    }
+
+    hv_return_t r = hv_vm_create(HV_VM_DEFAULT);
+    if (r != HV_SUCCESS) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorVMCreate
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"hv_vm_create failed with 0x%x. The app is not signed with com.apple.security.hypervisor, or this Mac cannot host a virtual machine.", (unsigned)r]}];
+        return NO;
+    }
+    r = hv_vm_map(_ram, 0, _ramSize, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+    if (r != HV_SUCCESS) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorVMMap
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"hv_vm_map of %zu bytes at IPA 0 failed with 0x%x.", _ramSize, (unsigned)r]}];
+        return NO;
+    }
+    r = hv_vcpu_create(&_vcpu, &_exitInfo, NULL);
+    if (r != HV_SUCCESS) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorVCPUCreate
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"hv_vcpu_create failed with 0x%x.", (unsigned)r]}];
+        return NO;
+    }
+    if (![self authorInitialEL1State:error]) return NO;
+
+    _started = YES;
+    BOLog(@"vm started: ram=%llu MiB image=%@ sha256=%@ entry=0x%llx kernel_memory=0x%llx",
+          kBORamBytes / (1024ULL * 1024ULL), _imagePath.lastPathComponent, _imageSHA256,
+          _imageEntryPC, _imageMemoryBytes);
+    return YES;
+}
+
+/* The canonical 256-byte boot block at GPA 0x10000. Every field below is
+ * checked by the guest at boot; a wrong one stops it before it can draw
+ * anything, which looks like a black window and nothing else. */
+- (void)authorBootBlock {
+    BOBootInfo b;
+    memset(&b, 0, sizeof(b));
+    memcpy(b.magic, "ADOSARMB", 8);
+    b.version = 1;
+    b.structure_bytes = 256;
+    b.ram_bytes = kBORamBytes;
+    b.kernel_gpa = kBOKernelLoadGPA;
+    b.kernel_memory_bytes = _imageMemoryBytes;
+    b.entry_pc = _imageEntryPC;
+    b.reserved_platform[0] = 0;
+    b.reserved_platform[1] = 0;
+    b.stack_gpa = kBOStackGPA;
+    b.stack_bytes = kBOStackBytes;
+    b.framebuffer_gpa = kBOFramebufferGPA;
+    b.framebuffer_bytes = kBOFramebufferBytes;
+    b.width = kBOFramebufferWidth;
+    b.height = kBOFramebufferHeight;
+    b.stride = kBOFramebufferStride;
+    b.pixel_format = kBOFramebufferBGRX32;
+    b.input_control_gpa = kBOInputControlGPA;
+    b.input_events_gpa = kBOInputEventsGPA;
+    b.input_capacity = kBOInputCapacity;
+    b.input_event_bytes = kBOEventBytes;
+    b.input_generation = _generation;
+    b.architecture = kBOArchitecture;
+    b.initial_pstate = kBOInitialPSTATE;
+    /* reserved[0] bit 0: the host answers HVC 0xad03. Bits 1..4 stay clear: we
+     * offer no app load and ask for no trace, so the console is a plain boot. */
+    b.reserved[0] = kBORandomCap;
+    /* reserved[1]: wall clock at boot, ns since the Unix epoch. 0 would declare
+     * a clockless machine, and some guest builds refuse to run on one. */
+    b.reserved[1] = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000000000.0);
+    for (int i = 2; i < 13; i++) b.reserved[i] = 0;
+    memcpy(_ram + kBOBootGPA, &b, sizeof(b));
+}
+
+/* The shared input ring's control page. The host sets generation>=1 and zeroes
+ * the ring, indices and guest_ready at a fresh start; the guest refuses the
+ * boot unless host_status says the ring is active. */
+- (void)authorInputRing {
+    BOInputControl *c = (BOInputControl *)(_ram + kBOInputControlGPA);
+    memset(c, 0, sizeof(*c));
+    memset(_ram + kBOInputEventsGPA, 0, (size_t)kBOInputCapacity * kBOEventBytes);
+    c->producer = 0;
+    c->consumer = 0;
+    c->generation = _generation;
+    c->capacity = kBOInputCapacity;
+    c->event_bytes = kBOEventBytes;
+    c->guest_ready = 0;
+    c->host_status = kBOInputActive;
+}
+
+/* Initial CPU state the image expects: EL1h, PSTATE 0x3c5,
+ * PC = load+entry, SP_EL1 = stack top, X0 = boot GPA, X1..X30 zero,
+ * SCTLR_EL1 M/C/I off with the RES1 bits the CPU reports preserved. */
+- (BOOL)authorInitialEL1State:(NSError **)error {
+    hv_return_t r;
+    uint64_t pc = _imageEntryPC;
+    uint64_t cpsr = kBOInitialPSTATE;
+
+    r = hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc);
+    if (r != HV_SUCCESS) goto regfail;
+    r = hv_vcpu_set_reg(_vcpu, HV_REG_CPSR, cpsr);
+    if (r != HV_SUCCESS) goto regfail;
+    for (uint32_t i = 0; i <= 30; i++) {
+        uint64_t zero = 0;
+        r = hv_vcpu_set_reg(_vcpu, (hv_reg_t)(HV_REG_X0 + i), zero);
+        if (r != HV_SUCCESS) goto regfail;
+    }
+    {
+        uint64_t boot = kBOBootGPA;
+        r = hv_vcpu_set_reg(_vcpu, HV_REG_X0, boot);
+        if (r != HV_SUCCESS) goto regfail;
+    }
+    r = hv_vcpu_set_sys_reg(_vcpu, HV_SYS_REG_SP_EL1, kBOStackGPA + kBOStackBytes);
+    if (r != HV_SUCCESS) goto regfail;
+    {
+        /* MMU, data cache and instruction cache off, as the ABI's initial state
+         * requires. A fresh vCPU already has them off, so a refused write here is
+         * reported and survived rather than fatal: the log names it, and the
+         * read-back below says what the guest will actually start with. */
+        uint64_t sctlr = 0;
+        r = hv_vcpu_get_sys_reg(_vcpu, HV_SYS_REG_SCTLR_EL1, &sctlr);
+        if (r != HV_SUCCESS) {
+            BOLog(@"warning: could not read SCTLR_EL1 (0x%x)", (unsigned)r);
+        } else {
+            sctlr &= ~((uint64_t)1u);        /* M: stage-1 MMU off */
+            sctlr &= ~((uint64_t)(1u << 2)); /* C: data cache off */
+            sctlr &= ~((uint64_t)(1u << 12));/* I: instruction cache off */
+            hv_return_t wr = hv_vcpu_set_sys_reg(_vcpu, HV_SYS_REG_SCTLR_EL1, sctlr);
+            if (wr != HV_SUCCESS) {
+                BOLog(@"warning: SCTLR_EL1 write refused (0x%x); keeping the framework's reset value",
+                      (unsigned)wr);
+            }
+            uint64_t back = 0;
+            hv_vcpu_get_sys_reg(_vcpu, HV_SYS_REG_SCTLR_EL1, &back);
+            BOLog(@"initial SCTLR_EL1 wrote=0x%llx reads=0x%llx (M=%llu C=%llu I=%llu) PC=0x%llx CPSR=0x%llx SP_EL1=0x%llx",
+                  sctlr, back, back & 1u, (back >> 2) & 1u, (back >> 12) & 1u,
+                  pc, cpsr, kBOStackGPA + kBOStackBytes);
+        }
+    }
+    return YES;
+
+regfail:
+    if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorVCPURegister
+                                        userInfo:@{NSLocalizedDescriptionKey:
+                                            [NSString stringWithFormat:@"Setting the initial CPU state failed with 0x%x.", (unsigned)r]}];
+    return NO;
+}
+
+- (BOOL)guestReady {
+    if (_ram == NULL) return NO;
+    volatile BOInputControl *c = (volatile BOInputControl *)(_ram + kBOInputControlGPA);
+    return c->guest_ready == 1u;
+}
+
+- (void)copyFramebufferInto:(uint8_t *)destination {
+    if (_ram == NULL || destination == NULL) return;
+    [_frameLock lock];
+    if (_snapshot != NULL) memcpy(destination, _snapshot, (size_t)kBOFramebufferStride * kBOFramebufferHeight);
+    [_frameLock unlock];
+}
+
+- (NSString *)consoleText {
+    [_inputLock lock];
+    NSString *s = [[NSString alloc] initWithData:_console encoding:NSUTF8StringEncoding];
+    [_inputLock unlock];
+    return s ?: @"";
+}
+
+- (void)snapshotFramebuffer {
+    if (_ram == NULL || _snapshot == NULL) return;
+    const uint8_t *fb = _ram + kBOFramebufferGPA;
+    [_frameLock lock];
+    memcpy(_snapshot, fb, (size_t)kBOFramebufferStride * kBOFramebufferHeight);
+    [_frameLock unlock];
+}
+
+/* ------------------------------------------------------------------ */
+/* Input queue                                                        */
+/* ------------------------------------------------------------------ */
+- (void)postPointerX:(int32_t)x y:(int32_t)y {
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > (int32_t)kBOFramebufferWidth - 1) x = (int32_t)kBOFramebufferWidth - 1;
+    if (y > (int32_t)kBOFramebufferHeight - 1) y = (int32_t)kBOFramebufferHeight - 1;
+    [_inputLock lock];
+    _pointerX = x;
+    _pointerY = y;
+    _pointerDirty = YES;
+    [_inputLock unlock];
+}
+
+- (void)queueEventFrame:(const BOEvent *)events count:(NSUInteger)count {
+    NSData *frame = [NSData dataWithBytes:events length:count * sizeof(BOEvent)];
+    [_inputLock lock];
+    [_pendingFrames addObject:frame];
+    if (_pendingFrames.count > 256) [_pendingFrames removeObjectAtIndex:0];
+    [_inputLock unlock];
+}
+
+- (void)postKey:(uint16_t)code pressed:(BOOL)pressed {
+    BOEvent e[2];
+    e[0].type = kBOEvKey;
+    e[0].code = code;
+    e[0].value = pressed ? 1 : 0;
+    e[1].type = kBOEvSyn;
+    e[1].code = 0;
+    e[1].value = 0;
+    [self queueEventFrame:e count:2];
+}
+
+- (void)postButton:(uint16_t)code pressed:(BOOL)pressed {
+    /* A frame may not exceed 16 events. */
+    [_inputLock lock];
+    int32_t px = _pointerX, py = _pointerY;
+    [_inputLock unlock];
+    BOEvent f[4];
+    f[0].type = kBOEvAbs;
+    f[0].code = kBOAbsX;
+    f[0].value = px;
+    f[1].type = kBOEvAbs;
+    f[1].code = kBOAbsY;
+    f[1].value = py;
+    f[2].type = kBOEvKey;
+    f[2].code = code;
+    f[2].value = pressed ? 1 : 0;
+    f[3].type = kBOEvSyn;
+    f[3].code = 0;
+    f[3].value = 0;
+    [self queueEventFrame:f count:4];
+}
+
+/* Publishes queued frames and the pointer position. Called only while the vCPU
+ * is stopped, which is the ABI's rule for touching the ring. */
+- (void)publishPendingInput {
+    if (_ram == NULL) return;
+    volatile BOInputControl *c = (volatile BOInputControl *)(_ram + kBOInputControlGPA);
+    if (c->guest_ready != 1u) return;
+
+    [_inputLock lock];
+    NSArray *frames = [_pendingFrames copy];
+    [_pendingFrames removeAllObjects];
+    BOOL pointerDirty = _pointerDirty;
+    int32_t px = _pointerX, py = _pointerY;
+    _pointerDirty = NO;
+    [_inputLock unlock];
+
+    uint32_t producer = c->producer;
+    uint32_t consumer = c->consumer;
+    uint32_t used = producer - consumer;
+    if (used > kBOInputCapacity) used = kBOInputCapacity;
+
+    if (pointerDirty) {
+        if (used + 3 <= kBOInputCapacity) {
+            BOEvent ev[3];
+            ev[0].type = kBOEvAbs; ev[0].code = kBOAbsX; ev[0].value = px;
+            ev[1].type = kBOEvAbs; ev[1].code = kBOAbsY; ev[1].value = py;
+            ev[2].type = kBOEvSyn; ev[2].code = 0;       ev[2].value = 0;
+            uint8_t *ring = _ram + kBOInputEventsGPA;
+            for (uint32_t i = 0; i < 3; i++) {
+                uint32_t slot = (producer + i) % kBOInputCapacity;
+                memcpy(ring + (size_t)slot * kBOEventBytes, &ev[i], kBOEventBytes);
+            }
+            producer += 3;
+            used += 3;
+        } else {
+            [_inputLock lock]; _pointerDirty = YES; [_inputLock unlock];
+        }
+    }
+
+    for (NSData *frame in frames) {
+        NSUInteger count = frame.length / sizeof(BOEvent);
+        if (count == 0 || count > 16) continue;
+        if (used + count > kBOInputCapacity) {
+            /* Backpressure: keep the frame for the next tick rather than
+             * overwriting a slot the guest has not read. */
+            [_inputLock lock];
+            [_pendingFrames insertObject:frame atIndex:0];
+            [_inputLock unlock];
+            break;
+        }
+        const BOEvent *ev = (const BOEvent *)frame.bytes;
+        uint8_t *ring = _ram + kBOInputEventsGPA;
+        for (NSUInteger i = 0; i < count; i++) {
+            uint32_t slot = (producer + (uint32_t)i) % kBOInputCapacity;
+            memcpy(ring + (size_t)slot * kBOEventBytes, &ev[i], kBOEventBytes);
+        }
+        producer += (uint32_t)count;
+        used += (uint32_t)count;
+    }
+
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    c->producer = producer; /* producer last: the guest sees whole frames only */
+}
+
+/* ------------------------------------------------------------------ */
+/* Run loop                                                           */
+/* ------------------------------------------------------------------ */
+- (void)handleHVC:(uint16_t)imm yield:(BOOL *)outYield {
+    uint64_t x0 = 0, x1 = 0;
+    *outYield = NO;
+    switch (imm) {
+        case kBOHVCPutchar: {
+            hv_vcpu_get_reg(_vcpu, HV_REG_X0, &x0);
+            uint8_t ch = (uint8_t)(x0 & 0xffu);
+            [_inputLock lock];
+            if (_console.length < 65536) [_console appendBytes:&ch length:1];
+            [_inputLock unlock];
+            if (ch == '\n' || ch == '\r') {
+                NSString *s = [self consoleText];
+                NSRange lastNL = [s rangeOfString:@"\n" options:NSBackwardsSearch];
+                NSString *line = (lastNL.location == NSNotFound) ? s : [s substringFromIndex:lastNL.location + 1];
+                if (line.length) BOAppendToFile(BOGuestLogPath(), [line stringByAppendingString:@"\n"]);
+            }
+            break;
+        }
+        case kBOHVCYield:
+            *outYield = YES;
+            break;
+        case kBOHVCStop:
+            BOLog(@"guest requested stop (HVC 0xad02)");
+            _stopRequested = YES;
+            break;
+        case kBOHVCGetRandom: {
+            hv_vcpu_get_reg(_vcpu, HV_REG_X0, &x0);
+            hv_vcpu_get_reg(_vcpu, HV_REG_X1, &x1);
+            if (x1 > 0 && x1 <= 4096 && x0 + x1 <= kBORamBytes) {
+                arc4random_buf(_ram + x0, (size_t)x1);
+                hv_vcpu_set_reg(_vcpu, HV_REG_X0, 0);
+                hv_vcpu_set_reg(_vcpu, HV_REG_X1, x1);
+            } else {
+                BOLog(@"getrandom refused: gpa=0x%llx len=%llu", x0, x1);
+                hv_vcpu_set_reg(_vcpu, HV_REG_X0, 1);
+                hv_vcpu_set_reg(_vcpu, HV_REG_X1, 0);
+            }
+            break;
+        }
+        case kBOHVCHandback:
+            BOLog(@"guest handed back (HVC 0xad04)");
+            _stopRequested = YES;
+            break;
+        case kBOHVCLoad:
+            /* No LOAD capability was advertised, so this is unexpected. Answer
+             * ERR_NONE rather than leaving the guest waiting on a register. */
+            BOLog(@"load requested but no load capability was advertised (HVC 0xad05)");
+            hv_vcpu_set_reg(_vcpu, HV_REG_X0, 6);
+            break;
+        default:
+            BOLog(@"unknown HVC 0x%04x", imm);
+            break;
+    }
+}
+
+- (void)hostTick {
+    [self publishPendingInput];
+    [self snapshotFramebuffer];
+    if (_frameHandler) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.frameHandler) self.frameHandler();
+        });
+    }
+    /* The guest polls and yields; keep the host loop near 60 Hz so an idle
+     * Blanket OS does not spin a core flat out. */
+    uint64_t now = mach_absolute_time();
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    if (_lastTickMach != 0) {
+        uint64_t elapsedNs = (now - _lastTickMach) * tb.numer / tb.denom;
+        const uint64_t targetNs = 16000000ULL; /* ~60 Hz */
+        if (elapsedNs < targetNs) {
+            uint64_t sleepNs = targetNs - elapsedNs;
+            struct timespec ts;
+            ts.tv_sec = (time_t)(sleepNs / 1000000000ULL);
+            ts.tv_nsec = (long)(sleepNs % 1000000000ULL);
+            nanosleep(&ts, NULL);
+        }
+    }
+    _lastTickMach = mach_absolute_time();
+}
+
+/* The guest may yield on its own after every frame; it is not obliged to. This
+ * timer takes the vCPU back about 30 times a second so the window keeps up
+ * whatever the guest does, without the guest's cooperation. */
+- (void)refreshThreadMain {
+    @autoreleasepool {
+        while (!_stopRequested) {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 33000000L;
+            nanosleep(&ts, NULL);
+            if (_stopRequested) break;
+            hv_vcpus_exit(&_vcpu, 1);
+        }
+    }
+}
+
+- (void)runUntilStopped {
+    if (!_started) return;
+    _running = YES;
+    BOLog(@"vCPU run loop entered");
+    _refreshThread = [[NSThread alloc] initWithTarget:self selector:@selector(refreshThreadMain) object:nil];
+    _refreshThread.name = @"Blanket OS display timer";
+    [_refreshThread start];
+    while (!_stopRequested) {
+        hv_return_t r = hv_vcpu_run(_vcpu);
+        if (r != HV_SUCCESS) {
+            BOLog(@"hv_vcpu_run failed with 0x%x", (unsigned)r);
+            if (self.stopHandler) {
+                NSString *why = [NSString stringWithFormat:@"hv_vcpu_run failed with 0x%x", (unsigned)r];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self.stopHandler) self.stopHandler(why);
+                });
+            }
+            break;
+        }
+        hv_vcpu_exit_t *e = _exitInfo;
+        if (e->reason == HV_EXIT_REASON_EXCEPTION) {
+            uint64_t esr = e->exception.syndrome;
+            uint32_t ec = (uint32_t)((esr >> 26) & 0x3f);
+            if (ec == 0x16) { /* HVC64 */
+                uint16_t imm = (uint16_t)(esr & 0xffff);
+                BOOL yielded = NO;
+                [self handleHVC:imm yield:&yielded];
+                uint64_t pc = 0;
+                hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
+                hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc + 4);
+                if (yielded) [self hostTick];
+            } else {
+                uint64_t pc = 0;
+                hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
+                NSString *why = [NSString stringWithFormat:
+                    @"unexpected EL2 exception EC=0x%x ESR=0x%llx at PC=0x%llx", ec, esr, pc];
+                BOLog(@"%@", why);
+                if (self.stopHandler) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (self.stopHandler) self.stopHandler(why);
+                    });
+                }
+                break;
+            }
+        } else if (e->reason == HV_EXIT_REASON_CANCELED) {
+            /* Either the display timer asked for the vCPU back so a frame could be
+             * shown, or the app is shutting down. The guest's state is untouched
+             * either way; it resumes on the next run. */
+            if (_stopRequested) break;
+            [self hostTick];
+        } else {
+            BOLog(@"unexpected vCPU exit reason %d", (int)e->reason);
+            break;
+        }
+    }
+    _running = NO;
+    _stopRequested = YES;
+    [self snapshotFramebuffer];
+    BOLog(@"vCPU run loop left");
+}
+
+- (void)requestStop {
+    _stopRequested = YES;
+    if (_started) hv_vcpus_exit(&_vcpu, 1);
+}
+
+- (void)dealloc {
+    if (_started) {
+        hv_vcpus_exit(&_vcpu, 1);
+        hv_vcpu_destroy(_vcpu);
+        hv_vm_destroy();
+    }
+    if (_snapshot != NULL) free(_snapshot);
+    if (_ram != NULL && _ram != MAP_FAILED) munmap(_ram, _ramSize);
+}
+
+@end

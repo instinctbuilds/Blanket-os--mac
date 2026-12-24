@@ -1,0 +1,59 @@
+name: Blanket OS Mac app
+
+# Builds Blanket OS.app on GitHub's Apple Silicon runner, signs it ad-hoc with
+# the hypervisor entitlement, zips it, and attaches it to a release. Release
+# assets on a public repository download without signing in.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show the toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Build and sign
+        run: |
+          set -euo pipefail
+          chmod +x build-app.sh
+          ./build-app.sh --out "$RUNNER_TEMP/out"
+
+      - name: Zip the app
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/out"
+          ditto -c -k --sequesterRsrc --keepParent "Blanket OS.app" "$RUNNER_TEMP/BlanketOS-mac.zip"
+          shasum -a 256 "$RUNNER_TEMP/BlanketOS-mac.zip" | tee "$RUNNER_TEMP/zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlanketOS-mac
+          path: |
+            ${{ runner.temp }}/BlanketOS-mac.zip
+            ${{ runner.temp }}/zip.sha256
+          if-no-files-found: error
+
+      - name: Publish a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="macapp-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" \
+            "$RUNNER_TEMP/BlanketOS-mac.zip" "$RUNNER_TEMP/zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Blanket OS Mac app $tag" \
+            --notes "Built on $(uname -m) macOS $(sw_vers -productVersion) from ${GITHUB_SHA}."

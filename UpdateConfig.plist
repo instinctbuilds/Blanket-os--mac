@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- The Update button reads this. It is a link-shared JSON file, fetched
+         without cookies or sign-in. Change the URL here, at packaging time,
+         and no rebuild of the source is needed. -->
+    <key>ManifestURL</key>
+    <string>https://drive.google.com/uc?export=download&amp;id=19gZqny82koP1sq4WJu6FTzV_VYRmZORu</string>
+</dict>
+</plist>
