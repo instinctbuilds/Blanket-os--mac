@@ -316,6 +316,7 @@ void BOLog(NSString *format, ...) {
     uint64_t _pcUnclear;
     uint64_t _exitLogged;
     NSMutableString *_exitFirst;
+    NSString *_lastExit;
     /* The store the guest is served from. */
     int      _storeFD;
     uint64_t _blkRequests;
@@ -935,6 +936,7 @@ regfail:
             break;
         case kBOHVCStop:
             BOLog(@"guest requested stop (HVC 0xad02)");
+            [self noteLastExit:@"the guest asked to stop (HVC 0xad02)"];
             _stopRequested = YES;
             break;
         case kBOHVCGetRandom: {
@@ -953,6 +955,7 @@ regfail:
         }
         case kBOHVCHandback:
             BOLog(@"guest handed back (HVC 0xad04)");
+            [self noteLastExit:@"the guest handed control back (HVC 0xad04)"];
             _stopRequested = YES;
             break;
         case kBOHVCLoad:
@@ -1010,9 +1013,14 @@ regfail:
     uint64_t now = mach_absolute_time();
     static mach_timebase_info_data_t tb;
     if (tb.denom == 0) mach_timebase_info(&tb);
-    if (_diagLastBeatMach == 0) { _diagLastBeatMach = now; return; }
-    uint64_t elapsedNs = (now - _diagLastBeatMach) * tb.numer / tb.denom;
-    if (elapsedNs < 1000000000ULL) return;
+    /* The first reading is taken at once, not one second later. A guest that
+     * prints everything and stops inside that second is exactly the guest this
+     * paragraph exists for, and it used to be the one guest it could not
+     * describe. */
+    if (_diagLastBeatMach != 0) {
+        uint64_t elapsedNs = (now - _diagLastBeatMach) * tb.numer / tb.denom;
+        if (elapsedNs < 1000000000ULL) return;
+    }
     _diagLastBeatMach = now;
     _diagTick++;
 
@@ -1192,8 +1200,35 @@ regfail:
     [_inputLock lock];
     if (_exitFirst == nil) _exitFirst = [NSMutableString string];
     [_exitFirst appendFormat:@"#%llu %@\n", (unsigned long long)_exitLogged, what];
+    _lastExit = [what copy];
     [_inputLock unlock];
     BOLog(@"exit %llu %@", (unsigned long long)_exitLogged, what);
+}
+
+- (void)noteLastExit:(NSString *)what {
+    if (what == nil) return;
+    [_inputLock lock];
+    _lastExit = [what copy];
+    [_inputLock unlock];
+}
+
+/* What the host can say without a reading: the loop's own state, every exit
+ * counted by cause, and the last one in words. Always available, including
+ * after the loop has left - which is the moment a reading cannot be taken any
+ * more and the old panel went silent about the guest and blamed the host. */
+- (NSString *)runStateText {
+    [_inputLock lock];
+    NSString *last = [_lastExit copy];
+    [_inputLock unlock];
+    uint64_t hvcTotal = _hvcOther;
+    for (int i = 0; i < 8; i++) hvcTotal += _hvcCount[i];
+    NSString *tail = last.length ? [@"   last exit: " stringByAppendingString:last] : @"";
+    return [NSString stringWithFormat:
+        @"run loop %@   vCPU exits=%llu   cancelled=%llu   exceptions=%llu   calls to the host=%llu   ready=%d%@",
+        _running ? @"running" : @"NOT RUNNING",
+        (unsigned long long)_diagExits, (unsigned long long)_cancelCount,
+        (unsigned long long)_excCount, (unsigned long long)hvcTotal,
+        [self guestReady] ? 1 : 0, tail];
 }
 
 - (void)countHVC:(uint16_t)imm {
@@ -1220,6 +1255,7 @@ regfail:
         _diagExits++;
         if (r != HV_SUCCESS) {
             BOLog(@"hv_vcpu_run failed with 0x%x", (unsigned)r);
+            [self noteLastExit:[NSString stringWithFormat:@"hv_vcpu_run failed with 0x%x", (unsigned)r]];
             if (self.stopHandler) {
                 NSString *why = [NSString stringWithFormat:@"hv_vcpu_run failed with 0x%x", (unsigned)r];
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -1281,6 +1317,7 @@ regfail:
             [self hostTick];
         } else {
             BOLog(@"unexpected vCPU exit reason %d", (int)e->reason);
+            [self noteLastExit:[NSString stringWithFormat:@"the vCPU came back for an unexpected reason (%d)", (int)e->reason]];
             break;
         }
     }

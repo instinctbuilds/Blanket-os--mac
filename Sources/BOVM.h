@@ -69,6 +69,13 @@ void BOLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
  * nothing drawn in it can say why instead of being black. */
 - (NSString *)diagnosticText;
 
+/* What the host knows right now, without waiting for a reading: whether the run
+ * loop is still going, how many times the vCPU has come back and why, and the
+ * last exit in words. A guest that finished in under a second used to leave the
+ * window saying the host had not taken its first reading, which accused the
+ * host of the guest's stopping. */
+- (NSString *)runStateText;
+
 /* The last n bytes the guest printed, as hex. A console full of one repeated
  * byte is unreadable as text and unambiguous as hex. */
 - (NSString *)consoleHexTail:(NSUInteger)n;

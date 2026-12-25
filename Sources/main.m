@@ -256,8 +256,14 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     [title drawInRect:NSMakeRect(x, y - 17.0, w, 17.0) withAttributes:head];
     y -= 30.0;
 
+    /* The run loop's own state first: it is true whether or not a reading has
+     * been taken, and it is the difference between a guest that is still going
+     * and one that stopped. The old sentence here said the host had not taken
+     * its first reading, which blamed the host for a guest that had finished. */
+    NSString *state = [self.vm runStateText];
     NSString *diag = [self.vm diagnosticText];
-    if (diag.length == 0) diag = @"The host has not taken its first reading yet.";
+    if (diag.length == 0) diag = @"No reading yet: the host reads the CPU once a second while it is stopped.";
+    diag = [NSString stringWithFormat:@"%@\n%@", state, diag];
     NSRect dRect = [diag boundingRectWithSize:NSMakeSize(w, 240.0)
                                       options:NSStringDrawingUsesLineFragmentOrigin
                                    attributes:mono];

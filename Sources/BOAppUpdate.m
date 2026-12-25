@@ -127,9 +127,12 @@ int BOAppUpdateRunApply(int argc, const char *argv[]) {
         pid_t parent = (pid_t)atoi(argv[5]);
         NSFileManager *fm = [NSFileManager defaultManager];
 
-        /* Wait for the app that started us to go away. Bounded: a parent that
-         * will not exit is not a reason to sit here for ever. */
-        for (int i = 0; i < 600; i++) {
+        /* Wait for the app that started us to go away. Bounded by the clock, not
+         * by a count of sleeps: usleep(100ms) is a minimum, and on a busy machine
+         * six hundred of them is not sixty seconds. The test that runs this on
+         * every build found that out - it waited eighty-five. */
+        time_t deadline = time(NULL) + 60;
+        while (time(NULL) < deadline) {
             if (parent <= 0 || kill(parent, 0) != 0) break;
             usleep(100000);
         }
@@ -164,7 +167,8 @@ int BOAppUpdateRunApply(int argc, const char *argv[]) {
 
         pid_t child = BOLaunchBundleExecutable(installed);
         BOOL started = NO;
-        for (int i = 0; i < 200 && child > 0; i++) {
+        time_t startedBy = time(NULL) + 20;
+        while (child > 0 && time(NULL) < startedBy) {
             usleep(100000);
             NSData *data = [NSData dataWithContentsOfFile:BOStartMarkerPath()];
             if (data != nil) {
