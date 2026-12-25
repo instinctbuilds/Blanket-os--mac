@@ -1,8 +1,14 @@
 name: Blanket OS Mac app
 
 # Builds Blanket OS.app on GitHub's Apple Silicon runner, signs it ad-hoc with
-# the hypervisor entitlement, zips it, and attaches it to a release. Release
-# assets on a public repository download without signing in.
+# the hypervisor entitlement, puts it in a disk image and attaches that to a
+# release. Release assets on a public repository download without signing in.
+#
+# The default system image is NOT in this repository. It is fetched from the
+# manifest the app itself carries (Contents/Resources/UpdateConfig.plist ->
+# ManifestURL), checked against the digest that manifest names, and handed to
+# the build, which copies it inside the app before signing. A build that cannot
+# fetch it still ships, and the release notes say so.
 
 on:
   push:
@@ -25,35 +31,111 @@ jobs:
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
 
+      - name: Fetch the default image
+        id: image
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/img"
+          python3 - "$RUNNER_TEMP/img" <<'PY'
+          import hashlib, json, os, plistlib, sys, urllib.request
+
+          out = sys.argv[1]
+          cfg = plistlib.load(open("UpdateConfig.plist", "rb"))
+          manifest_url = cfg["ManifestURL"]
+          print("manifest:", manifest_url)
+
+          def get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "curl/8.4.0"})
+              with urllib.request.urlopen(req, timeout=300) as r:
+                  return r.read()
+
+          manifest = json.loads(get(manifest_url).decode("utf-8"))
+          print("manifest keys:", sorted(manifest.keys()))
+          print("build:", manifest.get("build"), "version:", manifest.get("version"),
+                "size:", manifest.get("size"))
+          url = manifest["image_url"]
+          want = str(manifest["sha256"]).strip().lower()
+          print("image:", url)
+          data = get(url)
+          got = hashlib.sha256(data).hexdigest()
+          print("bytes:", len(data))
+          print("sha256:", got)
+          if got != want:
+              raise SystemExit("sha256 mismatch: manifest says %s, bytes are %s" % (want, got))
+          if not data.startswith(b"ADOSARM1"):
+              raise SystemExit("not a Blanket OS image: first bytes are %r" % data[:8])
+          path = os.path.join(out, "blanket-os.ados")
+          open(path, "wb").write(data)
+          print("wrote:", path)
+          PY
+
       - name: Build and sign
         run: |
           set -euo pipefail
           chmod +x build-app.sh
-          ./build-app.sh --out "$RUNNER_TEMP/out"
+          if [ -f "$RUNNER_TEMP/img/blanket-os.ados" ]; then
+            ./build-app.sh --out "$RUNNER_TEMP/out" --image "$RUNNER_TEMP/img/blanket-os.ados"
+          else
+            echo "::warning::no default image was fetched; the app will ask for one on first run"
+            ./build-app.sh --out "$RUNNER_TEMP/out"
+          fi
 
-      - name: Zip the app
+      - name: Report what went inside
+        id: report
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/out"
-          ditto -c -k --sequesterRsrc --keepParent "Blanket OS.app" "$RUNNER_TEMP/BlanketOS-mac.zip"
-          shasum -a 256 "$RUNNER_TEMP/BlanketOS-mac.zip" | tee "$RUNNER_TEMP/zip.sha256"
+          img="$RUNNER_TEMP/out/Blanket OS.app/Contents/Resources/blanket-os.ados"
+          notes="$RUNNER_TEMP/notes.md"
+          if [ -f "$img" ]; then
+            digest="$(shasum -a 256 "$img" | cut -d' ' -f1)"
+            bytes="$(stat -f%z "$img")"
+            echo "Bundled image: $digest ($bytes bytes). The window title shows the first twelve characters of the digest the app computed from the image it is actually running." > "$notes"
+            echo "image_digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "bundled=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "No image is bundled: the app asks for one on first run, with its drop zone and Choose Image." > "$notes"
+            echo "image_digest=none" >> "$GITHUB_OUTPUT"
+            echo "bundled=no" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$notes"
+
+      - name: Make the disk image
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dmg"
+          cp -R "$RUNNER_TEMP/out/Blanket OS.app" "$RUNNER_TEMP/dmg/"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          hdiutil create -volname "Blanket OS" -srcfolder "$RUNNER_TEMP/dmg" \
+            -ov -format UDZO "$RUNNER_TEMP/BlanketOS-mac.dmg"
+          shasum -a 256 "$RUNNER_TEMP/BlanketOS-mac.dmg" | tee "$RUNNER_TEMP/dmg.sha256"
+          ls -l "$RUNNER_TEMP/BlanketOS-mac.dmg"
 
       - uses: actions/upload-artifact@v4
         with:
           name: BlanketOS-mac
           path: |
-            ${{ runner.temp }}/BlanketOS-mac.zip
-            ${{ runner.temp }}/zip.sha256
+            ${{ runner.temp }}/BlanketOS-mac.dmg
+            ${{ runner.temp }}/dmg.sha256
           if-no-files-found: error
 
       - name: Publish a release
         env:
           GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ steps.report.outputs.image_digest }}
         run: |
           set -euo pipefail
           tag="macapp-${GITHUB_RUN_NUMBER}"
+          {
+            echo "Built on $(uname -m) macOS $(sw_vers -productVersion) from ${GITHUB_SHA}."
+            echo
+            cat "$RUNNER_TEMP/notes.md"
+            echo
+            echo "Open the disk image, drag Blanket OS to Applications, then clear the download flag once:"
+            echo '    xattr -dr com.apple.quarantine "/Applications/Blanket OS.app"'
+          } > "$RUNNER_TEMP/release-notes.md"
           gh release create "$tag" \
-            "$RUNNER_TEMP/BlanketOS-mac.zip" "$RUNNER_TEMP/zip.sha256" \
+            "$RUNNER_TEMP/BlanketOS-mac.dmg" "$RUNNER_TEMP/dmg.sha256" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Blanket OS Mac app $tag" \
-            --notes "Built on $(uname -m) macOS $(sw_vers -productVersion) from ${GITHUB_SHA}."
+            --notes-file "$RUNNER_TEMP/release-notes.md"

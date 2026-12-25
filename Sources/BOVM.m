@@ -211,6 +211,16 @@ void BOLog(NSString *format, ...) {
     NSThread *_refreshThread;
     NSData  *_bodyData;
     NSUInteger _bodyBytes;
+    /* The heartbeat: what the host can see of the guest once a second. */
+    uint64_t _diagLastBeatMach;
+    uint64_t _diagTick;
+    uint64_t _diagExits;
+    uint64_t _diagFirstPC;
+    uint64_t _diagPrevPC;
+    uint64_t _diagMoves;
+    BOOL     _diagPrevSeen;
+    BOOL     _diagPCSeen;
+    NSString *_diagText;
 }
 @end
 
@@ -502,6 +512,13 @@ regfail:
     return c->guest_ready == 1u;
 }
 
+- (NSString *)diagnosticText {
+    [_inputLock lock];
+    NSString *s = [_diagText copy];
+    [_inputLock unlock];
+    return s ?: @"";
+}
+
 - (void)copyFramebufferInto:(uint8_t *)destination {
     if (_ram == NULL || destination == NULL) return;
     [_frameLock lock];
@@ -725,6 +742,66 @@ regfail:
         }
     }
     _lastTickMach = mach_absolute_time();
+    [self heartbeat];
+}
+
+/* ------------------------------------------------------------------ */
+/* The one-second heartbeat                                           */
+/* ------------------------------------------------------------------ */
+/* A black window used to be the one failure this app could not describe: every
+ * fault it knows about is a dialog, so a guest that never printed and never
+ * faulted left nothing to read. This reads the guest's program counter once a
+ * second while the vCPU is stopped, which separates the only two states that
+ * can produce that window: the CPU never executed (the counter never moves
+ * off the entry point) or it is executing and has not reached its first
+ * print (the counter moves). */
+- (void)heartbeat {
+    if (_ram == NULL) return;
+    uint64_t now = mach_absolute_time();
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    if (_diagLastBeatMach == 0) { _diagLastBeatMach = now; return; }
+    uint64_t elapsedNs = (now - _diagLastBeatMach) * tb.numer / tb.denom;
+    if (elapsedNs < 1000000000ULL) return;
+    _diagLastBeatMach = now;
+    _diagTick++;
+
+    uint64_t pc = 0;
+    hv_return_t r = hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
+    BOOL ready = [self guestReady];
+    if (r == HV_SUCCESS) {
+        if (!_diagPCSeen) { _diagPCSeen = YES; _diagFirstPC = pc; }
+        if (_diagPrevSeen && pc != _diagPrevPC) _diagMoves++;
+        _diagPrevPC = pc;
+        _diagPrevSeen = YES;
+    }
+
+    NSString *words;
+    if (r != HV_SUCCESS) {
+        words = [NSString stringWithFormat:
+            @"The host could not read the CPU's program counter (error 0x%x).", (unsigned)r];
+    } else if (ready) {
+        words = @"The guest is running.";
+    } else if (_diagMoves == 0 && _diagTick >= 2) {
+        words = [NSString stringWithFormat:
+            @"The CPU has not moved. After %llu seconds it is still at 0x%llx, the guest's first instruction, so the guest never started executing.",
+            (unsigned long long)_diagTick, pc];
+    } else if (_diagMoves == 0) {
+        words = [NSString stringWithFormat:
+            @"First reading taken: the CPU is at 0x%llx. The next reading says whether it moves.", pc];
+    } else {
+        words = [NSString stringWithFormat:
+            @"The CPU is running, but the guest has not drawn or printed. It is at 0x%llx and has moved %llu times in %llu seconds.",
+            pc, (unsigned long long)_diagMoves, (unsigned long long)_diagTick];
+    }
+
+    NSString *text = [NSString stringWithFormat:@"%@\nCPU pc=0x%llx  ready=%d  seconds=%llu  vCPU exits=%llu",
+                      words, pc, ready ? 1 : 0,
+                      (unsigned long long)_diagTick, (unsigned long long)_diagExits];
+    [_inputLock lock];
+    _diagText = [text copy];
+    [_inputLock unlock];
+    BOLog(@"heartbeat %@", [text stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
 }
 
 /* The guest may yield on its own after every frame; it is not obliged to. This
@@ -747,11 +824,18 @@ regfail:
     if (!_started) return;
     _running = YES;
     BOLog(@"vCPU run loop entered");
+    {
+        uint64_t pc0 = 0;
+        if (hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc0) == HV_SUCCESS) {
+            BOLog(@"initial guest PC=0x%llx (image entry from the header: 0x%llx)", pc0, _imageEntryPC);
+        }
+    }
     _refreshThread = [[NSThread alloc] initWithTarget:self selector:@selector(refreshThreadMain) object:nil];
     _refreshThread.name = @"Blanket OS display timer";
     [_refreshThread start];
     while (!_stopRequested) {
         hv_return_t r = hv_vcpu_run(_vcpu);
+        _diagExits++;
         if (r != HV_SUCCESS) {
             BOLog(@"hv_vcpu_run failed with 0x%x", (unsigned)r);
             if (self.stopHandler) {

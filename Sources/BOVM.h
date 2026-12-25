@@ -62,6 +62,12 @@ void BOLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 - (void)copyFramebufferInto:(uint8_t *)destination;
 - (NSString *)consoleText;
 
+/* One plain-words line, updated once a second while the VM runs, saying what
+ * the host can see of the guest: whether the CPU ever executed, where it is,
+ * and how many times the vCPU has come back. It exists so that a window with
+ * nothing drawn in it can say why instead of being black. */
+- (NSString *)diagnosticText;
+
 /* Input. These are queued on the caller's thread and published to the shared
  * ring only while the vCPU is stopped. */
 - (void)postPointerX:(int32_t)x y:(int32_t)y;

@@ -14,6 +14,11 @@
 
 /* macOS virtual key code -> the Set1-derived code the guest maps. US layout.
  * 0 means this key has no guest equivalent. */
+/* Where the running image came from, in words: the copy shipped inside this
+ * app, the copy a previous drop installed, or the file he just dropped. The
+ * window says which, because an image nobody can identify is a defect. */
+static NSString *gImageSourceLabel = nil;
+
 static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     switch (kc) {
         case 0:   return 30;  /* A */
@@ -189,7 +194,10 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     }
 
     if (self.vm == nil || _pixels == NULL) return;
-    if (![self.vm guestReady]) return;
+    if (![self.vm guestReady]) {
+        [self drawNotReady];
+        return;
+    }
     [self.vm copyFramebufferInto:_pixels];
 
     NSRect target = [self imageRectForBounds:self.bounds];
@@ -213,6 +221,63 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     }
     CGDataProviderRelease(provider);
     CGColorSpaceRelease(space);
+}
+
+/* The VM is up but the guest has not set its ready word, so there is no frame
+ * to show. A black rectangle tells him nothing; this says what the host can
+ * see - whether the CPU ever executed, where it is, and anything the guest
+ * printed before it stalled - in the window itself, so a stalled boot
+ * diagnoses itself without hunting log files. */
+- (void)drawNotReady {
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *head = @{
+        NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.95 alpha:1.0],
+        NSFontAttributeName: [NSFont boldSystemFontOfSize:13.0],
+        NSParagraphStyleAttributeName: style,
+    };
+    NSDictionary *mono = @{
+        NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.84 alpha:1.0],
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular],
+        NSParagraphStyleAttributeName: style,
+    };
+    NSDictionary *dim = @{
+        NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.60 alpha:1.0],
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightRegular],
+        NSParagraphStyleAttributeName: style,
+    };
+
+    CGFloat x = 24.0;
+    CGFloat w = MAX(self.bounds.size.width - 48.0, 200.0);
+    CGFloat y = self.bounds.size.height - 30.0;
+
+    NSString *title = @"Blanket OS has not drawn anything yet";
+    [title drawInRect:NSMakeRect(x, y - 17.0, w, 17.0) withAttributes:head];
+    y -= 30.0;
+
+    NSString *diag = [self.vm diagnosticText];
+    if (diag.length == 0) diag = @"The host has not taken its first reading yet.";
+    NSRect dRect = [diag boundingRectWithSize:NSMakeSize(w, 240.0)
+                                      options:NSStringDrawingUsesLineFragmentOrigin
+                                   attributes:mono];
+    [diag drawInRect:NSMakeRect(x, y - dRect.size.height, w, dRect.size.height) withAttributes:mono];
+    y -= dRect.size.height + 22.0;
+
+    if (y < 60.0) return;
+    NSString *console = [self.vm consoleText];
+    NSString *header = console.length ? @"The guest printed:" : @"The guest has printed nothing.";
+    [header drawInRect:NSMakeRect(x, y - 14.0, w, 14.0) withAttributes:mono];
+    y -= 20.0;
+
+    if (console.length == 0) return;
+    NSArray<NSString *> *lines = [console componentsSeparatedByString:@"\n"];
+    NSUInteger from = lines.count > 18 ? lines.count - 18 : 0;
+    for (NSUInteger i = from; i < lines.count && y > 34.0; i++) {
+        NSString *line = lines[i];
+        if (line.length == 0) continue;
+        [line drawInRect:NSMakeRect(x, y - 12.0, w, 12.0) withAttributes:dim];
+        y -= 12.0;
+    }
 }
 
 - (NSPoint)guestPointForEvent:(NSEvent *)event {
@@ -467,6 +532,7 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
         [self showAlertWithTitle:@"That is not a Blanket OS image" message:error.localizedDescription];
         return;
     }
+    gImageSourceLabel = @"the file you dropped";
     self.view.showsDropHint = NO;
     self.chooseImageButton.hidden = YES;
     self.statusLabel.stringValue = @"";
@@ -556,6 +622,12 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
             [self.window makeFirstResponder:self.view];
             self.window.title = [NSString stringWithFormat:@"%@ - %@", [self windowTitle],
                                  [vm.imageSHA256 substringToIndex:12]];
+            /* Which image is actually running, and where it came from. */
+            self.statusLabel.stringValue = [NSString stringWithFormat:@"image %@ %@",
+                [vm.imageSHA256 substringToIndex:12],
+                gImageSourceLabel ?: @"from an unrecorded source"];
+            BOLog(@"running image %@ %@ (%@)", [vm.imageSHA256 substringToIndex:16],
+                  gImageSourceLabel ?: @"source unknown", vm.imagePath);
         });
         [vm runUntilStopped];
         BOLog(@"vm thread finished");
@@ -566,11 +638,13 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     NSString *installed = [BOUpdater installedImagePath];
     if ([[NSFileManager defaultManager] fileExistsAtPath:installed]) {
         BOLog(@"using installed image at %@", installed);
+        gImageSourceLabel = @"installed earlier";
         return installed;
     }
     NSString *bundled = [[NSBundle mainBundle] pathForResource:@"blanket-os" ofType:@"ados"];
     if (bundled != nil && [[NSFileManager defaultManager] fileExistsAtPath:bundled]) {
         BOLog(@"using image shipped inside the app at %@", bundled);
+        gImageSourceLabel = @"shipped inside this app";
         return bundled;
     }
     BOLog(@"no system image found");

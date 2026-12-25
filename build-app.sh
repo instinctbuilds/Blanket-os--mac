@@ -2,22 +2,34 @@
 # build-app.sh - compile Blanket OS.app from the sources beside this script.
 #
 #   ./build-app.sh --out /some/dir
+#   ./build-app.sh --out /some/dir --image /path/to/blanket-os.ados
 #
 # Needs Apple's Command Line Tools (clang) and nothing else: no Xcode project,
-# no package manager, no network. The system image is not part of this app, so
-# nothing here looks for one.
+# no package manager, no network.
+#
+# With --image the given system image is copied into Contents/Resources as
+# blanket-os.ados BEFORE the signature is made, so it is part of the sealed
+# bundle and the app boots it on first launch with nothing to drag. Without
+# --image the app is built exactly as before and asks for an image on first
+# run. The image is never compiled in and never committed here.
 
 set -euo pipefail
 
 OUT=""
+IMAGE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
+        --image) IMAGE="$2"; shift 2 ;;
         *) echo "build-app: unknown argument $1" >&2; exit 2 ;;
     esac
 done
 if [ -z "$OUT" ]; then
     echo "build-app: --out is required" >&2
+    exit 2
+fi
+if [ -n "$IMAGE" ] && [ ! -f "$IMAGE" ]; then
+    echo "build-app: --image: no such file: $IMAGE" >&2
     exit 2
 fi
 
@@ -39,6 +51,15 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "Info.plist" "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "UpdateConfig.plist" "$APP/Contents/Resources/UpdateConfig.plist"
+
+# The default image, if one was handed in. It goes in before codesign so the
+# seal covers it; adding it afterwards would break _CodeResources.
+if [ -n "$IMAGE" ]; then
+    cp "$IMAGE" "$APP/Contents/Resources/blanket-os.ados"
+    echo "== build-app: default image $(shasum -a 256 "$APP/Contents/Resources/blanket-os.ados" | cut -d' ' -f1) ($(stat -f%z "$APP/Contents/Resources/blanket-os.ados") bytes)"
+else
+    echo "== build-app: no default image; the app will ask for one on first run"
+fi
 
 set -x
 "$CLANG" -fobjc-arc -O2 -g -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK" \
