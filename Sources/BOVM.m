@@ -231,6 +231,9 @@ void BOLog(NSString *format, ...) {
     uint64_t _cancelCount;
     uint64_t _excCount;
     uint64_t _pcWriteFail;
+    uint64_t _pcAtHvc;
+    uint64_t _pcPastHvc;
+    uint64_t _pcUnclear;
     uint64_t _exitLogged;
     NSMutableString *_exitFirst;
 }
@@ -877,7 +880,8 @@ regfail:
     NSString *text = [NSString stringWithFormat:
         @"%@\nCPU pc=0x%016llx (read live, vCPU stopped)  ready=%d  seconds=%llu  vCPU exits=%llu\n"
          "calls: putchar=%llu yield=%llu stop=%llu random=%llu handback=%llu load=%llu other=%llu\n"
-         "cancelled=%llu exceptions=%llu pc-writes-failed=%llu",
+         "cancelled=%llu exceptions=%llu pc-writes-failed=%llu\n"
+         "pc was AT the hvc %llu times, PAST it %llu times, unclear %llu times",
         words, pc, ready ? 1 : 0,
         (unsigned long long)_diagTick, (unsigned long long)_diagExits,
         (unsigned long long)_hvcCount[0], (unsigned long long)_hvcCount[1],
@@ -885,7 +889,9 @@ regfail:
         (unsigned long long)_hvcCount[4], (unsigned long long)_hvcCount[5],
         (unsigned long long)_hvcOther,
         (unsigned long long)_cancelCount, (unsigned long long)_excCount,
-        (unsigned long long)_pcWriteFail];
+        (unsigned long long)_pcWriteFail,
+        (unsigned long long)_pcAtHvc, (unsigned long long)_pcPastHvc,
+        (unsigned long long)_pcUnclear];
     text = [text stringByAppendingString:probe];
     [_inputLock lock];
     _diagText = [text copy];
@@ -907,6 +913,39 @@ regfail:
             hv_vcpus_exit(&_vcpu, 1);
         }
     }
+}
+
+/* WHICH SIDE OF THE HVC THE PROGRAM COUNTER IS ON.
+ *
+ * The framework does not say whether the PC reported for an HVC exit points AT
+ * the instruction or PAST it, and the two answers differ by one instruction on
+ * every call. That is not academic: a guest string loop compiles to
+ *
+ *     ldrb w0,[x2] ; hvc #0xad00 ; add w1,w1,#1 ; ... ; b.ne back
+ *
+ * and if the host advances a PC that the framework has already advanced, the
+ * instruction it skips is the loop's own increment. The guest then prints the
+ * first byte of the string forever, never reaches the NUL, and looks exactly
+ * like a guest with an unterminated buffer.
+ *
+ * Guest RAM is mapped, so this is answerable rather than assumable: read the
+ * word at the reported PC and the word before it, and see which one is this
+ * exact HVC. The counts below are printed, so the answer is on the record. */
+- (uint32_t)insnAt:(uint64_t)gpa {
+    if (_ram == NULL || gpa + 4 > _ramSize) return 0xffffffffu;
+    uint32_t w = 0;
+    memcpy(&w, _ram + gpa, 4);
+    return w;
+}
+
+- (uint64_t)advanceForHVC:(uint16_t)imm reportedPC:(uint64_t)pc {
+    const uint32_t hvc = 0xD4000002u | ((uint32_t)imm << 5);
+    uint32_t at = [self insnAt:pc];
+    uint32_t before = (pc >= 4) ? [self insnAt:pc - 4] : 0;
+    if (at == hvc && before != hvc) { _pcAtHvc++; return 4; }      /* points at it: step over */
+    if (before == hvc && at != hvc) { _pcPastHvc++; return 0; }    /* already past it: leave it */
+    _pcUnclear++;
+    return 4;
 }
 
 /* The first thirty-two exits, named one by one, and then a count of every
@@ -965,10 +1004,14 @@ regfail:
                 [self handleHVC:imm yield:&yielded];
                 uint64_t pc = 0;
                 hv_return_t gr = hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
-                hv_return_t sr = hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc + 4);
+                uint64_t adv = [self advanceForHVC:imm reportedPC:pc];
+                hv_return_t sr = hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc + adv);
                 if (gr != HV_SUCCESS || sr != HV_SUCCESS) _pcWriteFail++;
-                [self noteExit:[NSString stringWithFormat:@"HVC 0x%04x pc=0x%016llx advance=%s",
-                                imm, pc, (gr == HV_SUCCESS && sr == HV_SUCCESS) ? "ok" : "FAILED"]];
+                [self noteExit:[NSString stringWithFormat:
+                    @"HVC 0x%04x pc=0x%016llx word@pc=%08x word@pc-4=%08x step=%llu advance=%s",
+                    imm, pc, [self insnAt:pc], (pc >= 4) ? [self insnAt:pc - 4] : 0u,
+                    (unsigned long long)adv,
+                    (gr == HV_SUCCESS && sr == HV_SUCCESS) ? "ok" : "FAILED"]];
                 if (yielded) [self hostTick];
             } else {
                 _excCount++;
