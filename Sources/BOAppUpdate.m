@@ -145,10 +145,20 @@ int BOAppUpdateRunApply(int argc, const char *argv[]) {
             return 1;
         }
         if (![fm moveItemAtPath:staged toPath:installed error:NULL]) {
-            [fm moveItemAtPath:previous toPath:installed error:NULL];
-            BOWriteJSON(BOResultPath(), @{@"ok": @NO,
-                @"message": @"I couldn't finish updating, so I put the old one back."});
-            BOLaunchBundleExecutable(installed);
+            /* The old bundle is the only app on disk at this point. Whether it
+             * comes back is checked, not assumed: an unchecked restore here is
+             * the one way this can leave him with no app and a message saying
+             * the opposite. */
+            if ([fm moveItemAtPath:previous toPath:installed error:NULL]) {
+                BOWriteJSON(BOResultPath(), @{@"ok": @NO,
+                    @"message": @"I couldn't finish updating, so I put the old one back."});
+                BOLaunchBundleExecutable(installed);
+            } else {
+                BOWriteJSON(BOResultPath(), @{@"ok": @NO, @"message":
+                    [NSString stringWithFormat:
+                        @"I couldn't finish updating, and I couldn't put the old one back. It is still here: %@",
+                        previous]});
+            }
             return 1;
         }
 
@@ -169,6 +179,11 @@ int BOAppUpdateRunApply(int argc, const char *argv[]) {
         }
         if (started) {
             [fm removeItemAtPath:BOStartMarkerPath() error:NULL];
+            /* The new one is running, so the old copy is no longer the thing
+             * that saves him - it is a second app in Applications that launches
+             * an older build if he double-clicks it. Not before this point: up
+             * to here it was the only bundle he had. */
+            [fm removeItemAtPath:previous error:NULL];
             return 0;
         }
 

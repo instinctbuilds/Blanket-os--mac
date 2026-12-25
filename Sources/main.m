@@ -742,8 +742,21 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     [appUpdate checkWithProgress:^(NSString *status) {
         self.statusLabel.stringValue = status;
     } completion:^(BOOL continueToImageCheck, NSString *message) {
+        /* WHAT THE APP HALF SAID IS PART OF THE ANSWER. It used to be dropped on
+         * the way to the image check, so "you're on the newest version" never
+         * reached the window and a button that had answered looked like a
+         * button that did nothing. Say it, let it be read, then carry on. */
+        if (message.length > 0) {
+            self.statusLabel.stringValue = message;
+            BOLog(@"app update: %@", message);
+        }
         if (continueToImageCheck) {
-            [self checkImageUpdate];
+            if (message.length > 0) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ [self checkImageUpdate]; });
+            } else {
+                [self checkImageUpdate];
+            }
             return;
         }
         self.updateButton.enabled = YES;

@@ -107,6 +107,17 @@ jobs:
           } >> "$GITHUB_ENV"
           ls -l "$RUNNER_TEMP/BlanketOS-app.zip"
 
+      # THE SWAP RUNS FOR REAL HERE. It is the one part of the updater that can
+      # be exercised without a person at a Mac, and until this step existed it
+      # had never run anywhere. Four cases on throwaway directories; the step
+      # fails if any expectation is not met, so a build that breaks the swap
+      # never reaches a release, and the log is the observation.
+      - name: Exercise the update swap
+        run: |
+          set -euo pipefail
+          chmod +x test-apply.sh
+          ./test-apply.sh "$RUNNER_TEMP/upd/Blanket OS.app"
+
       - name: Report what went inside
         id: report
         run: |
@@ -115,6 +126,7 @@ jobs:
           notes="$RUNNER_TEMP/notes.md"
           version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/out/Blanket OS.app/Contents/Info.plist")"
           echo "App version: $version" | tee -a "$notes"
+          echo "The app's own update swap was exercised on this machine before packaging: four cases, all passed." >> "$notes"
           if [ -f "$img" ]; then
             digest="$(shasum -a 256 "$img" | cut -d' ' -f1)"
             bytes="$(stat -f%z "$img")"
