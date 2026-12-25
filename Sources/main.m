@@ -283,8 +283,8 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 
     NSString *hex = [self.vm consoleHexTail:24];
     if (hex.length) {
-        [NSString stringWithFormat:@"Last console bytes: %@", hex]
-            drawInRect:NSMakeRect(x, y - 12.0, w, 12.0) withAttributes:dim];
+        NSString *hexLine = [NSString stringWithFormat:@"Last console bytes: %@", hex];
+        [hexLine drawInRect:NSMakeRect(x, y - 12.0, w, 12.0) withAttributes:dim];
         y -= 18.0;
     }
 
