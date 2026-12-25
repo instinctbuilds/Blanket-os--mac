@@ -71,6 +71,9 @@ jobs:
           PY
 
       - name: Build and sign
+        env:
+          BLANKET_BUILD_NUMBER: ${{ github.run_number }}
+          BLANKET_BUILD_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           chmod +x build-app.sh
@@ -87,6 +90,8 @@ jobs:
           set -euo pipefail
           img="$RUNNER_TEMP/out/Blanket OS.app/Contents/Resources/blanket-os.ados"
           notes="$RUNNER_TEMP/notes.md"
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/out/Blanket OS.app/Contents/Info.plist")"
+          echo "App version: $version" | tee -a "$notes"
           if [ -f "$img" ]; then
             digest="$(shasum -a 256 "$img" | cut -d' ' -f1)"
             bytes="$(stat -f%z "$img")"

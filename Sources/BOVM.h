@@ -25,6 +25,7 @@ typedef NS_ENUM(NSInteger, BOVMError) {
     BOVMErrorVMMap,
     BOVMErrorVCPUCreate,
     BOVMErrorVCPURegister,
+    BOVMErrorStoreFile,
 };
 
 /* Host log path: ~/Library/Logs/BlanketOS-host.log

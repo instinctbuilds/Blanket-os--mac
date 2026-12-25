@@ -553,6 +553,13 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
         [self showAlertWithTitle:@"Could not read that file" message:error.localizedDescription];
         return;
     }
+    /* build:0 on this path is deliberate and it means "unknown", not "older
+     * than everything": a file he drags in carries no build number, and the
+     * updater compares the DIGEST first, so an unknown build never decides an
+     * update on its own. It only becomes the deciding comparison if a manifest
+     * ever names a digest for a re-cut of the same image, and then an unknown
+     * installed build looks older than any number. Recorded here because the
+     * next reader will otherwise assume 0 was a mistake. */
     if (![BOUpdater installImageData:data digest:nil build:0 version:@"" error:&error]) {
         [self showAlertWithTitle:@"That is not a Blanket OS image" message:error.localizedDescription];
         return;

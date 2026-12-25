@@ -20,6 +20,9 @@
 #import <string.h>
 #import <time.h>
 #import <sys/mman.h>
+#import <sys/stat.h>
+#import <fcntl.h>
+#import <unistd.h>
 
 NSString *const BOVMErrorDomain = @"BOVMErrorDomain";
 
@@ -66,6 +69,83 @@ static const uint16_t kBOEvAbs      = 3u;
 static const uint16_t kBOAbsX       = 0u;
 static const uint16_t kBOAbsY       = 1u;
 static const uint16_t kBOButtonLeft = 0x110u;
+
+/* ------------------------------------------------------------------ */
+/* The store the guest is served from                                  */
+/* ------------------------------------------------------------------ */
+/* The guest's block layer asks the host for a mailbox BEFORE it looks for
+ * hardware (src/ad_blk_sdhci.c: `if (ad_blk_host_probe()) { ...host... }` and the
+ * SD controller is the else). With no mailbox it falls through to the ZynqMP SD
+ * controller at 0xFF160000, which no Mac has, and its first register read aborts
+ * the guest. So this app publishes the mailbox and serves it from a file - the
+ * path the ABI was designed around, in its own words: "a page can be served by a
+ * process outside the VM, which is what makes the rig proof and the Mac
+ * implementation the same protocol".
+ *
+ * TWO 4 KiB PAGES at 0x00050000: the control page and the 512-byte data page at
+ * +0x1000. One request outstanding at a time. The guest writes op, lba and
+ * status, then seq with a barrier; the host performs the I/O, writes status and
+ * the data, then echoes host_seq. Field offsets are the image's, from
+ * include/ad_blk_host.h. */
+/* THE DEVICE WINDOW THE GUEST MAPS AND THIS HOST DOES NOT HAVE.
+ *
+ * The kernel maps one 2 MiB block at 0xFF000000 as device memory (kernel.c, the
+ * durable-store row) because that is where the ZynqMP SD controller lives in the
+ * rig. A Mac has no such controller, and this app maps RAM only, so the guest's
+ * first register read inside that window is a stage-2 fault that kills the boot
+ * before the guest can run its own "no device here" check - ad_blk_sdhci.c reads
+ * the version register and returns AD_BLK_NO_DEVICE on 0xFFFF or 0.
+ *
+ * So a data access inside this window is answered here: reads return all ones at
+ * the access width, writes are ignored, and BOTH ARE COUNTED AND LOGGED. That is
+ * the difference between an absent device and a working one - the guest sees the
+ * same value a missing chip would drive, and the log says a device was emulated
+ * rather than served. Nothing outside this window is treated this way: an
+ * unmapped address anywhere else is still a fault and still stops the VM. */
+static const uint64_t kBODeviceWindowGPA = 0xFF000000ULL;
+static const uint64_t kBODeviceWindowEnd = 0x100000000ULL;
+
+static const uint64_t kBOBlkHostGPA     = 0x00050000ULL;
+static const uint64_t kBOBlkHostDataGPA = 0x00051000ULL;
+static const uint32_t kBOBlkBlockBytes  = 512u;
+static const uint32_t kBOBlkBlocks      = 65536u;   /* 32 MiB, a sparse file until the guest writes */
+static const uint32_t kBOBlkVersion     = 1u;
+static const uint32_t kBOBlkStatusOk    = 1u;
+static const uint32_t kBOBlkStatusError = 2u;
+static const uint32_t kBOBlkStatusRange = 3u;
+static const uint32_t kBOBlkOpRead      = 0u;
+static const uint32_t kBOBlkOpWrite     = 1u;
+static const uint32_t kBOBlkOpFlush     = 2u;
+
+typedef struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t block_bytes;
+    uint32_t capacity;
+    uint32_t status;      /* host -> guest */
+    uint64_t seq;         /* guest -> host */
+    uint64_t host_seq;    /* host -> guest */
+    uint32_t op;
+    uint32_t lba;
+    uint32_t requests;
+    uint32_t errors;
+    uint64_t service_ns;
+    uint32_t flushes;
+    uint32_t pad;
+    uint32_t guest_state;
+    uint32_t guest_saw;
+} BOBlkHost;
+
+_Static_assert(offsetof(BOBlkHost, version) == 0x08, "blk host version offset");
+_Static_assert(offsetof(BOBlkHost, block_bytes) == 0x0C, "blk host block_bytes offset");
+_Static_assert(offsetof(BOBlkHost, capacity) == 0x10, "blk host capacity offset");
+_Static_assert(offsetof(BOBlkHost, status) == 0x14, "blk host status offset");
+_Static_assert(offsetof(BOBlkHost, seq) == 0x18, "blk host seq offset");
+_Static_assert(offsetof(BOBlkHost, host_seq) == 0x20, "blk host host_seq offset");
+_Static_assert(offsetof(BOBlkHost, op) == 0x28, "blk host op offset");
+_Static_assert(offsetof(BOBlkHost, lba) == 0x2C, "blk host lba offset");
+_Static_assert(offsetof(BOBlkHost, guest_state) == 0x48, "blk host guest_state offset");
+_Static_assert(sizeof(BOBlkHost) == 0x50, "blk host control page layout");
 
 #pragma pack(push, 1)
 typedef struct {
@@ -236,6 +316,15 @@ void BOLog(NSString *format, ...) {
     uint64_t _pcUnclear;
     uint64_t _exitLogged;
     NSMutableString *_exitFirst;
+    /* The store the guest is served from. */
+    int      _storeFD;
+    uint64_t _blkRequests;
+    uint64_t _blkErrors;
+    uint64_t _blkFlushes;
+    BOOL     _blkServing;
+    NSString *_storePath;
+    uint64_t _devReads;
+    uint64_t _devWrites;
 }
 @end
 
@@ -348,6 +437,117 @@ void BOLog(NSString *format, ...) {
     return YES;
 }
 
++ (NSString *)storePath {
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    NSString *base = paths.count ? paths.firstObject
+                                 : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+    return [[base stringByAppendingPathComponent:@"Blanket OS"] stringByAppendingPathComponent:@"store.img"];
+}
+
+/* Publishes the mailbox and starts the thread that answers it. Called before the
+ * vCPU runs, so the guest's probe finds the page already written.
+ *
+ * IF THE FILE CANNOT BE CREATED THE VM DOES NOT START. A mailbox with no file
+ * behind it would answer every read with zeros - the guest would look alive and
+ * do nothing, which is worse than refusing, and it is the same standard that
+ * stops this app from mapping the SD controller it cannot emulate. */
+- (BOOL)startBlockServerWithError:(NSError **)error {
+    NSString *path = [[self class] storePath];
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    NSError *fmError = nil;
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                   withIntermediateDirectories:YES attributes:nil error:&fmError]) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorStoreFile
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Could not create %@: %@", dir,
+                                                    fmError.localizedDescription ?: @"unknown error"]}];
+        return NO;
+    }
+    int fd = open(path.fileSystemRepresentation, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) {
+        if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorStoreFile
+                                            userInfo:@{NSLocalizedDescriptionKey:
+                                                [NSString stringWithFormat:@"Could not open the store file %@: %s", path, strerror(errno)]}];
+        return NO;
+    }
+    const off_t want = (off_t)kBOBlkBlocks * (off_t)kBOBlkBlockBytes;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < want) {
+        if (ftruncate(fd, want) != 0) {
+            if (error) *error = [NSError errorWithDomain:BOVMErrorDomain code:BOVMErrorStoreFile
+                                                userInfo:@{NSLocalizedDescriptionKey:
+                                                    [NSString stringWithFormat:@"Could not size the store file %@ to %lld bytes: %s",
+                                                        path, (long long)want, strerror(errno)]}];
+            close(fd);
+            return NO;
+        }
+    }
+    _storeFD = fd;
+    _storePath = path;
+
+    BOBlkHost *c = (BOBlkHost *)(_ram + kBOBlkHostGPA);
+    memset(c, 0, sizeof *c);
+    memcpy(c->magic, "BLKHST01", 8);
+    c->version = kBOBlkVersion;
+    c->block_bytes = kBOBlkBlockBytes;
+    c->capacity = kBOBlkBlocks;
+    c->status = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    _blkServing = YES;
+    NSThread *t = [[NSThread alloc] initWithTarget:self selector:@selector(blockServerMain) object:nil];
+    t.name = @"Blanket OS store";
+    [t start];
+
+    BOLog(@"store published at 0x%llx: %u blocks of %u bytes, file %@",
+          kBOBlkHostGPA, kBOBlkBlocks, kBOBlkBlockBytes, path);
+    return YES;
+}
+
+/* One request at a time, answered in place. The guest polls host_seq with a
+ * bounded count, so a host that stops answering is the guest's timeout rather
+ * than its hang - and every failure here is reported to the guest as a status,
+ * never as silence. */
+- (void)blockServerMain {
+    @autoreleasepool {
+        volatile BOBlkHost *c = (volatile BOBlkHost *)(_ram + kBOBlkHostGPA);
+        uint8_t *data = _ram + kBOBlkHostDataGPA;
+        while (!_stopRequested) {
+            uint64_t seq = c->seq;
+            if (seq == c->host_seq) { usleep(200); continue; }
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            uint32_t op = c->op;
+            uint32_t lba = c->lba;
+            uint32_t status = kBOBlkStatusError;
+            if (op == kBOBlkOpRead || op == kBOBlkOpWrite) {
+                if (lba >= kBOBlkBlocks) {
+                    status = kBOBlkStatusRange;
+                } else {
+                    off_t off = (off_t)lba * (off_t)kBOBlkBlockBytes;
+                    ssize_t n = (op == kBOBlkOpRead)
+                        ? pread(_storeFD, data, kBOBlkBlockBytes, off)
+                        : pwrite(_storeFD, data, kBOBlkBlockBytes, off);
+                    if (n == (ssize_t)kBOBlkBlockBytes) status = kBOBlkStatusOk;
+                }
+            } else if (op == kBOBlkOpFlush) {
+                if (fsync(_storeFD) == 0) { status = kBOBlkStatusOk; _blkFlushes++; }
+            }
+            _blkRequests++;
+            if (status != kBOBlkStatusOk) {
+                _blkErrors++;
+                BOLog(@"store request failed: op=%u lba=%u status=%u", op, lba, status);
+            }
+            c->status = status;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            c->host_seq = seq;
+            c->requests = (uint32_t)_blkRequests;
+            c->errors = (uint32_t)_blkErrors;
+            c->flushes = (uint32_t)_blkFlushes;
+        }
+        _blkServing = NO;
+    }
+}
+
 - (BOOL)startWithError:(NSError **)error {
     if (_started) return YES;
 
@@ -367,6 +567,7 @@ void BOLog(NSString *format, ...) {
 
     [self authorBootBlock];
     [self authorInputRing];
+    if (![self startBlockServerWithError:error]) return NO;
 
     _snapshot = calloc(1, (size_t)kBOFramebufferStride * kBOFramebufferHeight);
     if (_snapshot == NULL) {
@@ -880,6 +1081,8 @@ regfail:
     NSString *text = [NSString stringWithFormat:
         @"%@\nCPU pc=0x%016llx (read live, vCPU stopped)  ready=%d  seconds=%llu  vCPU exits=%llu\n"
          "calls: putchar=%llu yield=%llu stop=%llu random=%llu handback=%llu load=%llu other=%llu\n"
+         "store: requests=%llu errors=%llu flushes=%llu serving=%d file=%@\n"
+         "absent devices: reads=%llu writes=%llu\n"
          "cancelled=%llu exceptions=%llu pc-writes-failed=%llu\n"
          "pc was AT the hvc %llu times, PAST it %llu times, unclear %llu times",
         words, pc, ready ? 1 : 0,
@@ -888,6 +1091,10 @@ regfail:
         (unsigned long long)_hvcCount[2], (unsigned long long)_hvcCount[3],
         (unsigned long long)_hvcCount[4], (unsigned long long)_hvcCount[5],
         (unsigned long long)_hvcOther,
+        (unsigned long long)_blkRequests, (unsigned long long)_blkErrors,
+        (unsigned long long)_blkFlushes, _blkServing ? 1 : 0,
+        _storePath.lastPathComponent ?: @"(none)",
+        (unsigned long long)_devReads, (unsigned long long)_devWrites,
         (unsigned long long)_cancelCount, (unsigned long long)_excCount,
         (unsigned long long)_pcWriteFail,
         (unsigned long long)_pcAtHvc, (unsigned long long)_pcPastHvc,
@@ -946,6 +1153,34 @@ regfail:
     if (before == hvc && at != hvc) { _pcPastHvc++; return 0; }    /* already past it: leave it */
     _pcUnclear++;
     return 4;
+}
+
+/* An absent device, answered the way a missing chip would answer: all ones on a
+ * read, nothing on a write. Returns NO when it cannot be done honestly - an
+ * instruction the syndrome does not describe (ISV=0) is not guessed at, and the
+ * caller falls through to the fault report. */
+- (BOOL)emulateAbsentDeviceWithISS:(uint32_t)iss address:(uint64_t)va pc:(uint64_t)pc {
+    if (((iss >> 24) & 1u) == 0) {
+        BOLog(@"device access at 0x%llx has no valid syndrome (ISV=0); not emulated", va);
+        return NO;
+    }
+    uint32_t sas = (iss >> 22) & 3u;
+    uint32_t srt = (iss >> 16) & 0x1fu;
+    BOOL write = ((iss >> 6) & 1u) != 0;
+    if (write) {
+        _devWrites++;
+        BOLog(@"device write at 0x%llx size=%u ignored: no device there", va, sas);
+    } else {
+        uint64_t ones = 0xFFFFFFFFFFFFFFFFULL;
+        if (sas == 0) ones = 0xFFULL;
+        else if (sas == 1) ones = 0xFFFFULL;
+        else if (sas == 2) ones = 0xFFFFFFFFULL;
+        _devReads++;
+        hv_vcpu_set_reg(_vcpu, (hv_reg_t)(HV_REG_X0 + srt), ones);
+        BOLog(@"device read at 0x%llx size=%u -> 0x%llx: no device there, answered as all ones", va, sas, ones);
+    }
+    hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc + 4);
+    return YES;
 }
 
 /* The first thirty-two exits, named one by one, and then a count of every
@@ -1014,9 +1249,18 @@ regfail:
                     (gr == HV_SUCCESS && sr == HV_SUCCESS) ? "ok" : "FAILED"]];
                 if (yielded) [self hostTick];
             } else {
-                _excCount++;
                 uint64_t pc = 0;
                 hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
+                /* A data access to a device window this host does not implement:
+                 * answer it as an absent device instead of stopping the guest. */
+                if ((ec == 0x24 || ec == 0x25)) {
+                    uint64_t va = e->exception.virtual_address;
+                    if (va >= kBODeviceWindowGPA && va < kBODeviceWindowEnd &&
+                        [self emulateAbsentDeviceWithISS:(uint32_t)(esr & 0x1FFFFFFu) address:va pc:pc]) {
+                        continue;
+                    }
+                }
+                _excCount++;
                 [self noteExit:[NSString stringWithFormat:@"exception EC=0x%x ESR=0x%016llx pc=0x%016llx", ec, esr, pc]];
                 NSString *why = [NSString stringWithFormat:
                     @"unexpected EL2 exception EC=0x%x ESR=0x%llx at PC=0x%llx", ec, esr, pc];
@@ -1057,6 +1301,9 @@ regfail:
         hv_vcpu_destroy(_vcpu);
         hv_vm_destroy();
     }
+    _stopRequested = YES;
+    for (int i = 0; i < 100 && _blkServing; i++) usleep(2000);
+    if (_storeFD > 0) { close(_storeFD); _storeFD = -1; }
     if (_snapshot != NULL) free(_snapshot);
     if (_ram != NULL && _ram != MAP_FAILED) munmap(_ram, _ramSize);
 }

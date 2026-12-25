@@ -49,6 +49,23 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "Info.plist" "$APP/Contents/Info.plist"
+
+# THE APP'S OWN VERSION, STAMPED FROM THE BUILD RATHER THAN LEFT AT 1841.
+# Two artefacts that report the same version cannot be told apart by Finder, by
+# System, or by anything that ever compares them. The number comes from the
+# build (the workflow passes the run number and the commit), and it is written
+# before codesign because the bundle's Info.plist is inside the seal.
+if [ -n "${BLANKET_BUILD_NUMBER:-}" ]; then
+    SHORT_VERSION="0.1.${BLANKET_BUILD_NUMBER}"
+    if [ -n "${BLANKET_BUILD_COMMIT:-}" ]; then
+        SHORT_VERSION="${SHORT_VERSION}-$(printf '%s' "$BLANKET_BUILD_COMMIT" | cut -c1-7)"
+    fi
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BLANKET_BUILD_NUMBER}" "$APP/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${SHORT_VERSION}" "$APP/Contents/Info.plist"
+    echo "== build-app: version $SHORT_VERSION (build ${BLANKET_BUILD_NUMBER})"
+else
+    echo "== build-app: no build number given; the version stays as Info.plist has it"
+fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "UpdateConfig.plist" "$APP/Contents/Resources/UpdateConfig.plist"
 
