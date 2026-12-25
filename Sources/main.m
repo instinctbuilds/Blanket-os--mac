@@ -274,7 +274,7 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 
     NSString *firstExits = [self.vm firstExitsText];
     if (firstExits.length) {
-        [@"First exits to the host:" drawInRect:NSMakeRect(x, y - 13.0, w, 13.0) withAttributes:mono];
+        [@"Exits to the host:" drawInRect:NSMakeRect(x, y - 13.0, w, 13.0) withAttributes:mono];
         y -= 16.0;
         NSArray<NSString *> *exits = [firstExits componentsSeparatedByString:@"\n"];
         NSUInteger shown = 0;

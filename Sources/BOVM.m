@@ -315,7 +315,7 @@ void BOLog(NSString *format, ...) {
     uint64_t _pcPastHvc;
     uint64_t _pcUnclear;
     uint64_t _exitLogged;
-    NSMutableString *_exitFirst;
+    NSMutableArray *_exitTail;
     NSString *_lastExit;
     /* The store the guest is served from. */
     int      _storeFD;
@@ -738,9 +738,21 @@ regfail:
 
 - (NSString *)firstExitsText {
     [_inputLock lock];
-    NSString *s = [_exitFirst copy];
+    NSArray *tail = [_exitTail copy];
+    uint64_t total = _exitLogged;
     [_inputLock unlock];
-    return s ?: @"";
+    if (tail.count == 0) return @"";
+    /* THE TAIL, NOT THE HEAD. The first thirty-two exits of a boot are its
+     * first line of output; the reason it stopped is at the end, and a head
+     * always shows the beginning however long the boot ran. */
+    uint64_t first = total - (uint64_t)tail.count + 1;
+    NSMutableString *out = [NSMutableString stringWithFormat:
+        @"(the last %lu of %llu exits to the host)\n",
+        (unsigned long)tail.count, (unsigned long long)total];
+    for (NSUInteger i = 0; i < tail.count; i++) {
+        [out appendFormat:@"#%llu %@\n", (unsigned long long)(first + i), tail[i]];
+    }
+    return out;
 }
 
 - (void)copyFramebufferInto:(uint8_t *)destination {
@@ -1195,11 +1207,11 @@ regfail:
  * kind. A fault that repeats two million times is one reason repeated, so the
  * first few are worth more than the last million. */
 - (void)noteExit:(NSString *)what {
-    if (_exitLogged >= 32) return;
     _exitLogged++;
     [_inputLock lock];
-    if (_exitFirst == nil) _exitFirst = [NSMutableString string];
-    [_exitFirst appendFormat:@"#%llu %@\n", (unsigned long long)_exitLogged, what];
+    if (_exitTail == nil) _exitTail = [NSMutableArray array];
+    if (_exitTail.count >= 32) [_exitTail removeObjectAtIndex:0];
+    [_exitTail addObject:what];
     _lastExit = [what copy];
     [_inputLock unlock];
     BOLog(@"exit %llu %@", (unsigned long long)_exitLogged, what);
@@ -1238,7 +1250,7 @@ regfail:
 
 - (void)runUntilStopped {
     if (!_started) return;
-    _exitFirst = [NSMutableString string];
+    _exitTail = [NSMutableArray array];
     _running = YES;
     BOLog(@"vCPU run loop entered");
     {
@@ -1325,6 +1337,14 @@ regfail:
     _stopRequested = YES;
     [self snapshotFramebuffer];
     BOLog(@"vCPU run loop left");
+    /* One last redraw. Without it the window keeps the picture from the last
+     * tick, which is why a guest that printed its reason for stopping in the
+     * final milliseconds showed a console ending on an earlier line. */
+    if (_frameHandler) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.frameHandler) self.frameHandler();
+        });
+    }
 }
 
 - (void)requestStop {
