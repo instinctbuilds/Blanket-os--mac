@@ -218,6 +218,7 @@ void BOLog(NSString *format, ...) {
     uint64_t _diagFirstPC;
     uint64_t _diagPrevPC;
     uint64_t _diagMoves;
+    BOOL     _diagProbeLogged;
     BOOL     _diagPrevSeen;
     BOOL     _diagPCSeen;
     NSString *_diagText;
@@ -556,6 +557,13 @@ regfail:
     return s ?: @"";
 }
 
+- (NSString *)hexOfRamAt:(uint64_t)gpa length:(NSUInteger)n {
+    if (_ram == NULL || gpa + n > _ramSize) return @"(outside the RAM this host mapped)";
+    NSMutableString *s = [NSMutableString string];
+    for (NSUInteger i = 0; i < n; i++) [s appendFormat:@"%02x", _ram[gpa + i]];
+    return s;
+}
+
 - (NSString *)consoleHexTail:(NSUInteger)n {
     [_inputLock lock];
     NSUInteger len = _console.length;
@@ -834,19 +842,40 @@ regfail:
             (unsigned long long)_cancelCount];
     } else if (_diagMoves == 0 && _diagTick >= 2) {
         words = [NSString stringWithFormat:
-            @"The CPU is executing and coming back to the same instruction: it is at 0x%llx every second and the guest has called the host %llu times, about %.0f a second. That is a loop, not a CPU that never started.",
+            @"The CPU is executing and coming back to the same instruction: every second the guest is at 0x%016llx with the vCPU stopped, and it has called the host %llu times, about %.0f a second. That is a loop, not a CPU that never started.",
             pc, (unsigned long long)hvcTotal, perSecond];
     } else if (_diagMoves == 0) {
         words = [NSString stringWithFormat:
-            @"First reading taken: the CPU is at 0x%llx. The next reading says whether it moves.", pc];
+            @"First reading taken: the CPU is at 0x%016llx. The next reading says whether it moves.", pc];
     } else {
         words = [NSString stringWithFormat:
-            @"The CPU is running, but the guest has not drawn. It is at 0x%llx and has moved %llu times in %llu seconds.",
+            @"The CPU is running, but the guest has not drawn. It is at 0x%016llx and has moved %llu times in %llu seconds.",
             pc, (unsigned long long)_diagMoves, (unsigned long long)_diagTick];
     }
 
+    /* The registers and the code around the program counter, read while the
+     * vCPU is stopped. A guest that prints the same byte forever is standing on
+     * an instruction that says why, and this is the only way to see it without
+     * the image's symbol table. */
+    NSString *probe = @"";
+    if (_diagTick >= 2 && r == HV_SUCCESS) {
+        uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0;
+        hv_vcpu_get_reg(_vcpu, HV_REG_X0, &x0);
+        hv_vcpu_get_reg(_vcpu, HV_REG_X1, &x1);
+        hv_vcpu_get_reg(_vcpu, HV_REG_X2, &x2);
+        hv_vcpu_get_reg(_vcpu, HV_REG_X3, &x3);
+        probe = [NSString stringWithFormat:
+            @"\nregs x0=0x%016llx x1=0x%016llx x2=0x%016llx x3=0x%016llx"
+             "\nRAM at the PC, 64 bytes: %@",
+            x0, x1, x2, x3, [self hexOfRamAt:pc length:64]];
+        if (!_diagProbeLogged) {
+            _diagProbeLogged = YES;
+            BOLog(@"probe %@", [probe stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
+        }
+    }
+
     NSString *text = [NSString stringWithFormat:
-        @"%@\nCPU pc=0x%llx  ready=%d  seconds=%llu  vCPU exits=%llu\n"
+        @"%@\nCPU pc=0x%016llx (read live, vCPU stopped)  ready=%d  seconds=%llu  vCPU exits=%llu\n"
          "calls: putchar=%llu yield=%llu stop=%llu random=%llu handback=%llu load=%llu other=%llu\n"
          "cancelled=%llu exceptions=%llu pc-writes-failed=%llu",
         words, pc, ready ? 1 : 0,
@@ -857,6 +886,7 @@ regfail:
         (unsigned long long)_hvcOther,
         (unsigned long long)_cancelCount, (unsigned long long)_excCount,
         (unsigned long long)_pcWriteFail];
+    text = [text stringByAppendingString:probe];
     [_inputLock lock];
     _diagText = [text copy];
     [_inputLock unlock];
@@ -937,14 +967,14 @@ regfail:
                 hv_return_t gr = hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
                 hv_return_t sr = hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc + 4);
                 if (gr != HV_SUCCESS || sr != HV_SUCCESS) _pcWriteFail++;
-                [self noteExit:[NSString stringWithFormat:@"HVC 0x%04x pc=0x%llx advance=%s",
+                [self noteExit:[NSString stringWithFormat:@"HVC 0x%04x pc=0x%016llx advance=%s",
                                 imm, pc, (gr == HV_SUCCESS && sr == HV_SUCCESS) ? "ok" : "FAILED"]];
                 if (yielded) [self hostTick];
             } else {
                 _excCount++;
                 uint64_t pc = 0;
                 hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
-                [self noteExit:[NSString stringWithFormat:@"exception EC=0x%x ESR=0x%llx pc=0x%llx", ec, esr, pc]];
+                [self noteExit:[NSString stringWithFormat:@"exception EC=0x%x ESR=0x%016llx pc=0x%016llx", ec, esr, pc]];
                 NSString *why = [NSString stringWithFormat:
                     @"unexpected EL2 exception EC=0x%x ESR=0x%llx at PC=0x%llx", ec, esr, pc];
                 BOLog(@"%@", why);
