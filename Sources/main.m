@@ -264,6 +264,31 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     y -= dRect.size.height + 22.0;
 
     if (y < 60.0) return;
+
+    NSString *firstExits = [self.vm firstExitsText];
+    if (firstExits.length) {
+        [@"First exits to the host:" drawInRect:NSMakeRect(x, y - 13.0, w, 13.0) withAttributes:mono];
+        y -= 16.0;
+        NSArray<NSString *> *exits = [firstExits componentsSeparatedByString:@"\n"];
+        NSUInteger shown = 0;
+        for (NSString *line in exits) {
+            if (line.length == 0) continue;
+            if (shown >= 8 || y < 96.0) break;
+            [line drawInRect:NSMakeRect(x, y - 12.0, w, 12.0) withAttributes:dim];
+            y -= 12.0;
+            shown++;
+        }
+        y -= 6.0;
+    }
+
+    NSString *hex = [self.vm consoleHexTail:24];
+    if (hex.length) {
+        [NSString stringWithFormat:@"Last console bytes: %@", hex]
+            drawInRect:NSMakeRect(x, y - 12.0, w, 12.0) withAttributes:dim];
+        y -= 18.0;
+    }
+
+    if (y < 60.0) return;
     NSString *console = [self.vm consoleText];
     NSString *header = console.length ? @"The guest printed:" : @"The guest has printed nothing.";
     [header drawInRect:NSMakeRect(x, y - 14.0, w, 14.0) withAttributes:mono];

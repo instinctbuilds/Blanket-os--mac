@@ -221,6 +221,17 @@ void BOLog(NSString *format, ...) {
     BOOL     _diagPrevSeen;
     BOOL     _diagPCSeen;
     NSString *_diagText;
+    /* Every vCPU exit, counted by what caused it. A fixed program counter with
+     * a climbing exit count is a loop only if the exits are calls the guest
+     * makes; if they are cancellations the CPU never ran at all. These counts
+     * are the difference, and they are what the window reports. */
+    uint64_t _hvcCount[8];
+    uint64_t _hvcOther;
+    uint64_t _cancelCount;
+    uint64_t _excCount;
+    uint64_t _pcWriteFail;
+    uint64_t _exitLogged;
+    NSMutableString *_exitFirst;
 }
 @end
 
@@ -519,6 +530,13 @@ regfail:
     return s ?: @"";
 }
 
+- (NSString *)firstExitsText {
+    [_inputLock lock];
+    NSString *s = [_exitFirst copy];
+    [_inputLock unlock];
+    return s ?: @"";
+}
+
 - (void)copyFramebufferInto:(uint8_t *)destination {
     if (_ram == NULL || destination == NULL) return;
     [_frameLock lock];
@@ -529,8 +547,24 @@ regfail:
 - (NSString *)consoleText {
     [_inputLock lock];
     NSString *s = [[NSString alloc] initWithData:_console encoding:NSUTF8StringEncoding];
+    /* A guest that prints one non-ASCII byte used to turn the whole console
+     * into an empty string, which reads exactly like a guest that printed
+     * nothing. Latin-1 maps every byte to a character and never fails, so the
+     * text is always there and the hex beside it says what the bytes are. */
+    if (s == nil) s = [[NSString alloc] initWithData:_console encoding:NSISOLatin1StringEncoding];
     [_inputLock unlock];
     return s ?: @"";
+}
+
+- (NSString *)consoleHexTail:(NSUInteger)n {
+    [_inputLock lock];
+    NSUInteger len = _console.length;
+    NSUInteger from = len > n ? len - n : 0;
+    const uint8_t *b = _console.bytes;
+    NSMutableString *s = [NSMutableString string];
+    for (NSUInteger i = from; i < len; i++) [s appendFormat:@"%02x ", b[i]];
+    [_inputLock unlock];
+    return s;
 }
 
 - (void)snapshotFramebuffer {
@@ -670,7 +704,11 @@ regfail:
             hv_vcpu_get_reg(_vcpu, HV_REG_X0, &x0);
             uint8_t ch = (uint8_t)(x0 & 0xffu);
             [_inputLock lock];
-            if (_console.length < 65536) [_console appendBytes:&ch length:1];
+            /* Keep the END of a long console, not the beginning: a guest stuck
+             * printing fills any fixed buffer, and the useful bytes are the
+             * ones it is printing now. */
+            if (_console.length >= 65536) [_console replaceBytesInRange:NSMakeRange(0, 32768) withBytes:NULL length:0];
+            [_console appendBytes:&ch length:1];
             [_inputLock unlock];
             if (ch == '\n' || ch == '\r') {
                 NSString *s = [self consoleText];
@@ -776,28 +814,49 @@ regfail:
         _diagPrevSeen = YES;
     }
 
+    uint64_t hvcTotal = _hvcOther;
+    for (int i = 0; i < 8; i++) hvcTotal += _hvcCount[i];
+    double perSecond = _diagTick > 0 ? (double)hvcTotal / (double)_diagTick : 0.0;
+
     NSString *words;
     if (r != HV_SUCCESS) {
         words = [NSString stringWithFormat:
             @"The host could not read the CPU's program counter (error 0x%x).", (unsigned)r];
     } else if (ready) {
         words = @"The guest is running.";
+    } else if (_excCount > 0) {
+        words = [NSString stringWithFormat:
+            @"The CPU took %llu exception(s) to the host; the first are listed below and name the faulting instruction.",
+            (unsigned long long)_excCount];
+    } else if (hvcTotal == 0 && _cancelCount > 0) {
+        words = [NSString stringWithFormat:
+            @"The CPU is not executing: all %llu vCPU runs came back cancelled before an instruction retired. This is the host taking the CPU back too early, not the guest.",
+            (unsigned long long)_cancelCount];
     } else if (_diagMoves == 0 && _diagTick >= 2) {
         words = [NSString stringWithFormat:
-            @"The CPU has not moved. After %llu seconds it is still at 0x%llx, the guest's first instruction, so the guest never started executing.",
-            (unsigned long long)_diagTick, pc];
+            @"The CPU is executing and coming back to the same instruction: it is at 0x%llx every second and the guest has called the host %llu times, about %.0f a second. That is a loop, not a CPU that never started.",
+            pc, (unsigned long long)hvcTotal, perSecond];
     } else if (_diagMoves == 0) {
         words = [NSString stringWithFormat:
             @"First reading taken: the CPU is at 0x%llx. The next reading says whether it moves.", pc];
     } else {
         words = [NSString stringWithFormat:
-            @"The CPU is running, but the guest has not drawn or printed. It is at 0x%llx and has moved %llu times in %llu seconds.",
+            @"The CPU is running, but the guest has not drawn. It is at 0x%llx and has moved %llu times in %llu seconds.",
             pc, (unsigned long long)_diagMoves, (unsigned long long)_diagTick];
     }
 
-    NSString *text = [NSString stringWithFormat:@"%@\nCPU pc=0x%llx  ready=%d  seconds=%llu  vCPU exits=%llu",
-                      words, pc, ready ? 1 : 0,
-                      (unsigned long long)_diagTick, (unsigned long long)_diagExits];
+    NSString *text = [NSString stringWithFormat:
+        @"%@\nCPU pc=0x%llx  ready=%d  seconds=%llu  vCPU exits=%llu\n"
+         "calls: putchar=%llu yield=%llu stop=%llu random=%llu handback=%llu load=%llu other=%llu\n"
+         "cancelled=%llu exceptions=%llu pc-writes-failed=%llu",
+        words, pc, ready ? 1 : 0,
+        (unsigned long long)_diagTick, (unsigned long long)_diagExits,
+        (unsigned long long)_hvcCount[0], (unsigned long long)_hvcCount[1],
+        (unsigned long long)_hvcCount[2], (unsigned long long)_hvcCount[3],
+        (unsigned long long)_hvcCount[4], (unsigned long long)_hvcCount[5],
+        (unsigned long long)_hvcOther,
+        (unsigned long long)_cancelCount, (unsigned long long)_excCount,
+        (unsigned long long)_pcWriteFail];
     [_inputLock lock];
     _diagText = [text copy];
     [_inputLock unlock];
@@ -820,8 +879,27 @@ regfail:
     }
 }
 
+/* The first thirty-two exits, named one by one, and then a count of every
+ * kind. A fault that repeats two million times is one reason repeated, so the
+ * first few are worth more than the last million. */
+- (void)noteExit:(NSString *)what {
+    if (_exitLogged >= 32) return;
+    _exitLogged++;
+    [_inputLock lock];
+    if (_exitFirst == nil) _exitFirst = [NSMutableString string];
+    [_exitFirst appendFormat:@"#%llu %@\n", (unsigned long long)_exitLogged, what];
+    [_inputLock unlock];
+    BOLog(@"exit %llu %@", (unsigned long long)_exitLogged, what);
+}
+
+- (void)countHVC:(uint16_t)imm {
+    if (imm >= kBOHVCPutchar && imm <= kBOHVCLoad) _hvcCount[imm - kBOHVCPutchar]++;
+    else _hvcOther++;
+}
+
 - (void)runUntilStopped {
     if (!_started) return;
+    _exitFirst = [NSMutableString string];
     _running = YES;
     BOLog(@"vCPU run loop entered");
     {
@@ -853,14 +931,20 @@ regfail:
             if (ec == 0x16) { /* HVC64 */
                 uint16_t imm = (uint16_t)(esr & 0xffff);
                 BOOL yielded = NO;
+                [self countHVC:imm];
                 [self handleHVC:imm yield:&yielded];
                 uint64_t pc = 0;
-                hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
-                hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc + 4);
+                hv_return_t gr = hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
+                hv_return_t sr = hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc + 4);
+                if (gr != HV_SUCCESS || sr != HV_SUCCESS) _pcWriteFail++;
+                [self noteExit:[NSString stringWithFormat:@"HVC 0x%04x pc=0x%llx advance=%s",
+                                imm, pc, (gr == HV_SUCCESS && sr == HV_SUCCESS) ? "ok" : "FAILED"]];
                 if (yielded) [self hostTick];
             } else {
+                _excCount++;
                 uint64_t pc = 0;
                 hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
+                [self noteExit:[NSString stringWithFormat:@"exception EC=0x%x ESR=0x%llx pc=0x%llx", ec, esr, pc]];
                 NSString *why = [NSString stringWithFormat:
                     @"unexpected EL2 exception EC=0x%x ESR=0x%llx at PC=0x%llx", ec, esr, pc];
                 BOLog(@"%@", why);
@@ -875,6 +959,7 @@ regfail:
             /* Either the display timer asked for the vCPU back so a frame could be
              * shown, or the app is shutting down. The guest's state is untouched
              * either way; it resumes on the next run. */
+            _cancelCount++;
             if (_stopRequested) break;
             [self hostTick];
         } else {

@@ -68,6 +68,14 @@ void BOLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
  * nothing drawn in it can say why instead of being black. */
 - (NSString *)diagnosticText;
 
+/* The last n bytes the guest printed, as hex. A console full of one repeated
+ * byte is unreadable as text and unambiguous as hex. */
+- (NSString *)consoleHexTail:(NSUInteger)n;
+
+/* The first thirty-two vCPU exits, one per line, each naming its cause: an HVC
+ * and its number, or an exception and its syndrome. */
+- (NSString *)firstExitsText;
+
 /* Input. These are queued on the caller's thread and published to the shared
  * ring only while the vCPU is stopped. */
 - (void)postPointerX:(int32_t)x y:(int32_t)y;
