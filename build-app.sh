@@ -81,9 +81,11 @@ fi
 set -x
 "$CLANG" -fobjc-arc -O2 -g -arch arm64 -mmacosx-version-min=13.0 -isysroot "$SDK" \
     -Wall -Wextra -Wno-unused-parameter \
+    -DBLANKET_BUILD_NUMBER=${BLANKET_BUILD_NUMBER:-0} \
+    -DBLANKET_BUILD_COMMIT=\"${BLANKET_BUILD_COMMIT:-unknown}\" \
     -framework Cocoa -framework Hypervisor \
     -o "$APP/Contents/MacOS/BlanketOS" \
-    Sources/main.m Sources/BOVM.m Sources/BOUpdater.m
+    Sources/main.m Sources/BOVM.m Sources/BOUpdater.m Sources/BOAppUpdate.m
 set +x
 
 echo "== build-app: signing ad-hoc with the hypervisor entitlement"

@@ -11,6 +11,7 @@
 
 #import "BOVM.h"
 #import "BOUpdater.h"
+#import "BOAppUpdate.h"
 
 /* macOS virtual key code -> the Set1-derived code the guest maps. US layout.
  * 0 means this key has no guest equivalent. */
@@ -508,6 +509,20 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     };
 
     [self ensureImageThenStart];
+
+    /* What the last update did, if it did something he should know about. A
+     * successful swap says nothing - the window is the message. */
+    NSString *lastUpdate = BOAppUpdateTakeResultMessage();
+    if (lastUpdate.length > 0) {
+        BOLog(@"reporting last update result: %@", lastUpdate);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"Update";
+            alert.informativeText = lastUpdate;
+            [alert addButtonWithTitle:@"OK"];
+            [alert runModal];
+        });
+    }
 }
 
 /* The image is not inside this app. On a first run there is none, so the app
@@ -720,6 +735,29 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     (void)sender;
     self.updateButton.enabled = NO;
     self.statusLabel.stringValue = @"Checking for updates…";
+    /* The app first: if there is a newer build of the window itself, that is
+     * what he wants, and it replaces this process. Only when there is not does
+     * the image check run, which is what this button used to do alone. */
+    BOAppUpdate *appUpdate = [[BOAppUpdate alloc] init];
+    [appUpdate checkWithProgress:^(NSString *status) {
+        self.statusLabel.stringValue = status;
+    } completion:^(BOOL continueToImageCheck, NSString *message) {
+        if (continueToImageCheck) {
+            [self checkImageUpdate];
+            return;
+        }
+        self.updateButton.enabled = YES;
+        self.statusLabel.stringValue = message;
+        BOLog(@"app update failed: %@", message);
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Update";
+        alert.informativeText = message;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+    }];
+}
+
+- (void)checkImageUpdate {
     BOUpdater *updater = [[BOUpdater alloc] init];
     [updater checkForUpdatesWithProgress:^(NSString *status) {
         self.statusLabel.stringValue = status;
@@ -766,8 +804,14 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 static BOAppDelegate *gDelegate = nil;
 
 int main(int argc, const char *argv[]) {
-    (void)argc; (void)argv;
     @autoreleasepool {
+        /* The installer is this same binary, run with a flag. It does its work
+         * and exits without ever creating an application. */
+        if (BOAppUpdateIsApplyMode(argc, argv)) return BOAppUpdateRunApply(argc, argv);
+        /* THE FIRST THING A LAUNCH DOES. The apply process waits for this file
+         * and puts the old app back if it does not appear, so it is written
+         * before the window, before the VM, before anything that can be slow. */
+        BOAppUpdateWriteStartMarker();
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         gDelegate = [[BOAppDelegate alloc] init];

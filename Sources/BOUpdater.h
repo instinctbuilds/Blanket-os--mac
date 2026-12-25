@@ -25,6 +25,8 @@ typedef NS_ENUM(NSInteger, BOUpdaterError) {
 + (BOOL)hasInstalledImage;
 /* YES only when this build was packaged with a manifest URL to check. */
 + (BOOL)hasManifestSource;
+/* The manifest address from UpdateConfig.plist, or nil. */
++ (NSString *)manifestURLString;
 + (NSString *)supportDirectory;
 + (NSString *)installedImagePath;
 + (uint64_t)installedBuild;          /* from installed.json, else 0 */

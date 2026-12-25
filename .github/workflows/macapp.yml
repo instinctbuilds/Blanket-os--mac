@@ -84,6 +84,29 @@ jobs:
             ./build-app.sh --out "$RUNNER_TEMP/out"
           fi
 
+      # THE SELF-UPDATE BUNDLE IS A DIFFERENT ARTEFACT ON PURPOSE: it carries no
+      # system image, so an app update can never replace the image he installed
+      # himself and is testing. The dmg keeps its bundled image for a fresh install.
+      - name: Build the update bundle
+        env:
+          BLANKET_BUILD_NUMBER: ${{ github.run_number }}
+          BLANKET_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ./build-app.sh --out "$RUNNER_TEMP/upd"
+          cd "$RUNNER_TEMP/upd"
+          ditto -c -k --sequesterRsrc --keepParent "Blanket OS.app" "$RUNNER_TEMP/BlanketOS-app.zip"
+          APP_SHA="$(shasum -a 256 "$RUNNER_TEMP/BlanketOS-app.zip" | cut -d' ' -f1)"
+          APP_SIZE="$(stat -f%z "$RUNNER_TEMP/BlanketOS-app.zip")"
+          EXE_SHA="$(shasum -a 256 "Blanket OS.app/Contents/MacOS/BlanketOS" | cut -d' ' -f1)"
+          echo "app zip: $APP_SHA ($APP_SIZE bytes), executable $EXE_SHA"
+          {
+            echo "APP_SHA=$APP_SHA"
+            echo "APP_SIZE=$APP_SIZE"
+            echo "EXE_SHA=$EXE_SHA"
+          } >> "$GITHUB_ENV"
+          ls -l "$RUNNER_TEMP/BlanketOS-app.zip"
+
       - name: Report what went inside
         id: report
         run: |
@@ -95,15 +118,29 @@ jobs:
           if [ -f "$img" ]; then
             digest="$(shasum -a 256 "$img" | cut -d' ' -f1)"
             bytes="$(stat -f%z "$img")"
-            echo "Bundled image: $digest ($bytes bytes). The window title shows the first twelve characters of the digest the app computed from the image it is actually running." > "$notes"
+            echo "Bundled image: $digest ($bytes bytes). The window title shows the first twelve characters of the digest the app computed from the image it is actually running." >> "$notes"
             echo "image_digest=$digest" >> "$GITHUB_OUTPUT"
             echo "bundled=yes" >> "$GITHUB_OUTPUT"
           else
-            echo "No image is bundled: the app asks for one on first run, with its drop zone and Choose Image." > "$notes"
+            echo "No image is bundled: the app asks for one on first run, with its drop zone and Choose Image." >> "$notes"
             echo "image_digest=none" >> "$GITHUB_OUTPUT"
             echo "bundled=no" >> "$GITHUB_OUTPUT"
           fi
           cat "$notes"
+          tag="macapp-${GITHUB_RUN_NUMBER}"
+          cat > "$RUNNER_TEMP/app-manifest.json" <<JSON
+          {
+            "app": {
+              "build": ${GITHUB_RUN_NUMBER},
+              "version": "0.1.${GITHUB_RUN_NUMBER}-$(printf '%s' "$GITHUB_SHA" | cut -c1-7)",
+              "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/BlanketOS-app.zip",
+              "sha256": "${APP_SHA}",
+              "size": ${APP_SIZE},
+              "exe_sha256": "${EXE_SHA}"
+            }
+          }
+          JSON
+          cat "$RUNNER_TEMP/app-manifest.json"
 
       - name: Make the disk image
         run: |
@@ -122,6 +159,8 @@ jobs:
           path: |
             ${{ runner.temp }}/BlanketOS-mac.dmg
             ${{ runner.temp }}/dmg.sha256
+            ${{ runner.temp }}/BlanketOS-app.zip
+            ${{ runner.temp }}/app-manifest.json
           if-no-files-found: error
 
       - name: Publish a release
@@ -141,6 +180,7 @@ jobs:
           } > "$RUNNER_TEMP/release-notes.md"
           gh release create "$tag" \
             "$RUNNER_TEMP/BlanketOS-mac.dmg" "$RUNNER_TEMP/dmg.sha256" \
+            "$RUNNER_TEMP/BlanketOS-app.zip" "$RUNNER_TEMP/app-manifest.json" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Blanket OS Mac app $tag" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
