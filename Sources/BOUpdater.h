@@ -37,6 +37,17 @@ typedef NS_ENUM(NSInteger, BOUpdaterError) {
 - (void)checkForUpdatesWithProgress:(void (^)(NSString *status))progress
                          completion:(void (^)(BOOL ok, NSString *message))completion;
 
+/* THE IMAGE THAT WAS HERE BEFORE THE LAST UPDATE. An update keeps the old
+ * image as blanket-os.ados.previous instead of deleting it, so a new image that
+ * installs but does not boot can be undone from the window with one press.
+ * Discarded once a frame has actually been drawn from the new one. */
++ (BOOL)hasPreviousImage;
+
+/* Quit and reopen this app, the way the updater does after installing. */
+- (void)relaunch;
++ (BOOL)restorePreviousImage:(NSError **)error;
++ (void)discardPreviousImage;
+
 /* Install image bytes the user picked from disk. The digest is computed here if
  * none is passed. Build 0 means "unknown build", which the update check handles
  * by comparing digests instead of numbers. */

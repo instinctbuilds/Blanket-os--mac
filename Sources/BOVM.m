@@ -317,6 +317,11 @@ void BOLog(NSString *format, ...) {
     uint64_t _exitLogged;
     NSMutableArray *_exitTail;
     NSString *_lastExit;
+    /* The guest's own stack pointer, read from the vCPU while it is stopped -
+     * the same way the PC is read. On a stop it is the SP at the stop call, and
+     * if a fault was nested it is the handler's stack, which is the difference
+     * between a first fault and a second one taken inside the vector. */
+    uint64_t _lastSP;
     /* The store the guest is served from. */
     int      _storeFD;
     uint64_t _blkRequests;
@@ -1099,13 +1104,13 @@ regfail:
     }
 
     NSString *text = [NSString stringWithFormat:
-        @"%@\nCPU pc=0x%016llx (read live, vCPU stopped)  ready=%d  seconds=%llu  vCPU exits=%llu\n"
+        @"%@\nCPU pc=0x%016llx sp=0x%016llx (read live, vCPU stopped)  ready=%d  seconds=%llu  vCPU exits=%llu\n"
          "calls: putchar=%llu yield=%llu stop=%llu random=%llu handback=%llu load=%llu other=%llu\n"
          "store: requests=%llu errors=%llu flushes=%llu serving=%d file=%@\n"
          "absent devices: reads=%llu writes=%llu\n"
          "cancelled=%llu exceptions=%llu pc-writes-failed=%llu\n"
          "pc was AT the hvc %llu times, PAST it %llu times, unclear %llu times",
-        words, pc, ready ? 1 : 0,
+        words, pc, (unsigned long long)_lastSP, ready ? 1 : 0,
         (unsigned long long)_diagTick, (unsigned long long)_diagExits,
         (unsigned long long)_hvcCount[0], (unsigned long long)_hvcCount[1],
         (unsigned long long)_hvcCount[2], (unsigned long long)_hvcCount[3],
@@ -1236,11 +1241,11 @@ regfail:
     for (int i = 0; i < 8; i++) hvcTotal += _hvcCount[i];
     NSString *tail = last.length ? [@"   last exit: " stringByAppendingString:last] : @"";
     return [NSString stringWithFormat:
-        @"run loop %@   vCPU exits=%llu   cancelled=%llu   exceptions=%llu   calls to the host=%llu   ready=%d%@",
+        @"run loop %@   vCPU exits=%llu   cancelled=%llu   exceptions=%llu   calls to the host=%llu   ready=%d   sp=0x%016llx%@",
         _running ? @"running" : @"NOT RUNNING",
         (unsigned long long)_diagExits, (unsigned long long)_cancelCount,
         (unsigned long long)_excCount, (unsigned long long)hvcTotal,
-        [self guestReady] ? 1 : 0, tail];
+        [self guestReady] ? 1 : 0, (unsigned long long)_lastSP, tail];
 }
 
 - (void)countHVC:(uint16_t)imm {
@@ -1287,6 +1292,8 @@ regfail:
                 [self handleHVC:imm yield:&yielded];
                 uint64_t pc = 0;
                 hv_return_t gr = hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
+                uint64_t sp = 0;
+                if (hv_vcpu_get_reg(_vcpu, HV_REG_SP, &sp) == HV_SUCCESS) _lastSP = sp;
                 uint64_t adv = [self advanceForHVC:imm reportedPC:pc];
                 hv_return_t sr = hv_vcpu_set_reg(_vcpu, HV_REG_PC, pc + adv);
                 if (gr != HV_SUCCESS || sr != HV_SUCCESS) _pcWriteFail++;
@@ -1299,6 +1306,8 @@ regfail:
             } else {
                 uint64_t pc = 0;
                 hv_vcpu_get_reg(_vcpu, HV_REG_PC, &pc);
+                uint64_t sp = 0;
+                if (hv_vcpu_get_reg(_vcpu, HV_REG_SP, &sp) == HV_SUCCESS) _lastSP = sp;
                 /* A data access to a device window this host does not implement:
                  * answer it as an absent device instead of stopping the guest. */
                 if ((ec == 0x24 || ec == 0x25)) {

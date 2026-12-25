@@ -453,6 +453,9 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 @property (nonatomic, strong) BOGuestView *view;
 @property (nonatomic, strong) NSButton *updateButton;
 @property (nonatomic, strong) NSButton *chooseImageButton;
+/* Shown only when a boot has produced no frame and an older image is still on
+ * disk. One press, one rename, no download. */
+@property (nonatomic, strong) NSButton *restoreButton;
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSMutableString *consoleTail;
 @property (nonatomic, assign) NSEventModifierFlags lastFlags;
@@ -505,6 +508,13 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     self.chooseImageButton.hidden = YES;
     [self.view addSubview:self.chooseImageButton];
 
+    self.restoreButton = [NSButton buttonWithTitle:@"Put the Previous Image Back" target:self action:@selector(restorePreviousImage:)];
+    self.restoreButton.bezelStyle = NSBezelStyleRounded;
+    self.restoreButton.frame = NSMakeRect(NSMidX(contentRect) - 110, NSMidY(contentRect) - 132, 220, 28);
+    self.restoreButton.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin;
+    self.restoreButton.hidden = YES;
+    [self.view addSubview:self.restoreButton];
+
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -548,6 +558,20 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     [self.view refresh];
 }
 
+
+/* The one press that undoes a bad image. The previous image is renamed back
+ * into place and the record of what was installed is dropped, so the next
+ * Update offers the new image again rather than believing it is installed. */
+- (void)restorePreviousImage:(id)sender {
+    NSError *error = nil;
+    if (![BOUpdater restorePreviousImage:&error]) {
+        [self showAlertWithTitle:@"Could not go back" message:error.localizedDescription];
+        return;
+    }
+    self.restoreButton.hidden = YES;
+    self.statusLabel.stringValue = @"Put the previous image back. Reopening…";
+    [[[BOUpdater alloc] init] relaunch];
+}
 
 - (void)chooseImage:(id)sender {
     (void)sender;
@@ -657,8 +681,18 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
             [self showFatal:[NSString stringWithFormat:@"Blanket OS could not load its guest image.\n\n%@", error.localizedDescription]];
             return;
         }
+        __block BOOL discardedPrevious = NO;
         vm.frameHandler = ^{
             [self.view refresh];
+            BOOL ready = [vm guestReady];
+            /* THE WAY BACK IS OFFERED ONLY WHILE THERE IS SOMETHING TO GO BACK
+             * TO AND NOTHING HAS BEEN DRAWN. Once a frame exists the new image
+             * works, and the old one is stale. */
+            self.restoreButton.hidden = ready || ![BOUpdater hasPreviousImage];
+            if (ready && !discardedPrevious) {
+                discardedPrevious = YES;
+                [BOUpdater discardPreviousImage];
+            }
         };
         vm.stopHandler = ^(NSString *reason) {
             [self guestStoppedWithReason:reason];
