@@ -53,9 +53,11 @@ def render(status, sentences, fallback):
     if st == "attached":
         who = ((status.get("agent") or {}) or {}).get("name") or fallback
         guest = status.get("guest")
-        if not isinstance(guest, dict):
-            return sentences["AttachedWithoutOS"].replace("%@", who), "attached, no guest link"
-        if guest.get("down"):
+        ever = status.get("guest_ever")
+        guest_ever = ever if isinstance(ever, bool) else isinstance(guest, dict)
+        if not guest_ever:
+            return sentences["AttachedWithoutOS"].replace("%@", who), "attached, no OS has dialled"
+        if isinstance(guest, dict) and guest.get("link") == "down":
             return sentences["OSGone"], "attached, guest link down"
         return sentences["Attached"].replace("%@", who), "attached"
     if st == "ready":
@@ -119,6 +121,18 @@ def main():
                 break
             time.sleep(0.1)
 
+        # DOES THE LISTENER IN THIS TREE REPORT THE LINK? The connection lane added guest_ever and
+        # guest.link to state(). Until that file is the one in tools/see/, the two link cases below
+        # can only be run against a stub, and this says so out loud instead of quietly proving less.
+        probe = control(ctl, "status")
+        real_fields = "guest_ever" in probe and (
+            probe.get("guest") is None or "link" in (probe.get("guest") or {}))
+        print("the listener in this tree %s the guest link fields (guest_ever, guest.link)"
+              % ("REPORTS" if real_fields else "DOES NOT REPORT"))
+        if not real_fields:
+            print("   -> the two link cases below run against a stub of that answer, not the listener.")
+        print()
+
         def step(label):
             try:
                 st = control(ctl, "status")
@@ -155,7 +169,15 @@ def main():
         stub.terminate()
         stub.wait(timeout=5)
         stub = None
-        time.sleep(1.5)
+        if real_fields:
+            # The link is measured on the call, so the next status after the guest closed reads down.
+            for _ in range(15):
+                st = control(ctl, "status")
+                if ((st.get("guest") or {}).get("link")) == "down":
+                    break
+                time.sleep(0.2)
+        else:
+            time.sleep(1.5)
         step("4. THE OS IS CLOSED, AGENT STILL ON")
 
         r = control(ctl, "stop")
@@ -216,20 +238,25 @@ def main():
         except OSError:
             pass
 
-    # THE HALF THE LISTENER CANNOT SAY YET. The connection lane is adding the guest link's state to
-    # state(); until it does, these two status lines are a stub. What is being checked here is only
-    # the app's half: given that answer, does it draw the sentence for it.
+    # THE HALF THE LISTENER IN THIS TREE CANNOT SAY. Only runs when the listener here is the older
+    # one: it feeds the app's mapping the status line the connection lane's listener sends, so the
+    # sentences are still exercised, and labels it as a stub rather than a proof.
     print()
-    print("the app's mapping against the status line the listener will send once it reports the link")
-    print("(a stub of a field that does not exist yet - the mapping is the app's, the JSON is not the listener's)")
-    for label, status in [
+    if real_fields:
+        print("the listener reports the link, so steps 4 and 6 above are the real cases; no stub needed")
+    else:
+        print("the app's mapping against the status line the newer listener sends (STUB - the JSON is")
+        print("not this tree's listener; the mapping is the app's)")
+    for label, status in ([] if real_fields else [
         ("attached, guest link down",
-         {"state": "attached", "agents": 1, "agent": {"name": "Claude-Code", "version": "1.0.0"},
-          "guest": {"peer": "127.0.0.1:49098", "up_for": 31.4, "requests": 12, "down": True}}),
+         {"state": "attached", "agents": 1, "agent": {"name": "Claude Code", "version": "1.0.0"},
+          "guest": {"peer": "127.0.0.1:49098", "up_for": 31.4, "requests": 12, "link": "down"},
+          "guest_ever": True}),
         ("attached, guest up (control)",
          {"state": "attached", "agents": 1, "agent": {"name": "Claude-Code", "version": "1.0.0"},
-          "guest": {"peer": "127.0.0.1:49098", "up_for": 31.4, "requests": 12, "down": False}}),
-    ]:
+          "guest": {"peer": "127.0.0.1:49098", "up_for": 31.4, "requests": 12, "link": "up"},
+          "guest_ever": True}),
+    ]):
         sentence, named = render(status, sentences, fallback)
         steps.append((label + " (stub JSON)", named, status, sentence))
         print("  %-34s -> %r" % (label, sentence))

@@ -154,14 +154,27 @@
          * there. A guest entry that says the link is down is the same fact one
          * step later - the OS was there and has gone. Both are read from the
          * listener's answer, never inferred here. */
-        id guest = status[@"guest"];
-        if (![guest isKindOfClass:[NSDictionary class]]) {
+        /* AN AGENT ON NOTHING. The listener reports the guest link as it measures
+         * it on this call: guest_ever says whether an OS has ever dialled, and
+         * guest.link says whether that link is up or down right now. An agent
+         * with no OS ever is one fact and an agent whose OS has gone is another,
+         * so the person is told which. Nothing here is inferred: a listener too
+         * old to send the fields leaves the state at attached, which is what it
+         * used to say. What the field cannot see is a peer that vanished without
+         * closing, so neither sentence claims more than a closed link. */
+        NSDictionary *guest = status[@"guest"];
+        id ever = status[@"guest_ever"];
+        BOOL guestEver = YES;
+        if ([ever respondsToSelector:@selector(boolValue)]) {
+            guestEver = [ever boolValue];
+        } else if (![guest isKindOfClass:[NSDictionary class]]) {
+            guestEver = NO;      /* an older listener: no field, and no guest entry either */
+        }
+        if (!guestEver) {
             _state = BOAgentStateAttachedWithoutOS;
-        } else {
-            id down = ((NSDictionary *)guest)[@"down"];
-            if ([down respondsToSelector:@selector(boolValue)] && [down boolValue]) {
-                _state = BOAgentStateOSGone;
-            }
+        } else if ([guest isKindOfClass:[NSDictionary class]] &&
+                   [guest[@"link"] isEqualToString:@"down"]) {
+            _state = BOAgentStateOSGone;
         }
     } else if ([s isEqualToString:@"ready"]) {
         _state = BOAgentStateReady;
