@@ -18,6 +18,8 @@ typedef NS_ENUM(NSInteger, BOAgentState) {
     BOAgentStateDialling,   /* something dialled, handshake unfinished */
     BOAgentStateReady,      /* the OS is attached, no agent has spoken */
     BOAgentStateAttached,   /* an agent named itself and is driving */
+    BOAgentStateAttachedWithoutOS,  /* an agent is on and nothing has dialled from the OS */
+    BOAgentStateOSGone,             /* the OS was there and its link has gone */
 };
 
 @interface BOAgentLink : NSObject

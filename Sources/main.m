@@ -490,6 +490,7 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSMutableString *consoleTail;
 @property (nonatomic, assign) NSEventModifierFlags lastFlags;
+@property (nonatomic, assign) BOOL agentPolling;
 @property (nonatomic, assign) BOOL shuttingDown;
 @end
 
@@ -884,6 +885,72 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
             [alert runModal];
         }
     }];
+}
+
+/* ---- the agent connection ---- */
+/* One press starts or ends the listener. Nothing here decides whether an agent
+ * is attached: the button only owns the listener's life, and the line under it
+ * is the listener's own answer. */
+- (void)toggleAgentConnection:(id)sender {
+    (void)sender;
+    if (self.agentLink.running) {
+        [self.agentLink endConnection];
+        [self.agentTimer invalidate];
+        self.agentTimer = nil;
+    } else {
+        NSString *why = nil;
+        if ([self.agentLink startWithError:&why]) {
+            [self startAgentTimerIfNeeded];
+        } else {
+            BOLog(@"agent link: the button could not start the listener: %@", why ?: @"unknown");
+        }
+    }
+    [self refreshAgentLine];
+}
+
+- (void)startAgentTimerIfNeeded {
+    if (self.agentTimer != nil) return;
+    self.agentTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                       target:self
+                                                     selector:@selector(agentTick:)
+                                                     userInfo:nil
+                                                      repeats:YES];
+    self.agentTimer.tolerance = 0.2;
+}
+
+/* The status read is blocking, so it goes off the main thread and the answer
+ * comes back to the label on the main one. One read in flight at a time: a
+ * listener that stops answering must not queue up reads behind it. */
+- (void)agentTick:(NSTimer *)timer {
+    (void)timer;
+    if (self.agentPolling) return;
+    if (!self.agentLink.running) {
+        [self.agentTimer invalidate];
+        self.agentTimer = nil;
+        [self refreshAgentLine];
+        return;
+    }
+    self.agentPolling = YES;
+    BOAgentLink *link = self.agentLink;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [link poll];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.agentPolling = NO;
+            [self refreshAgentLine];
+        });
+    });
+}
+
+- (void)refreshAgentLine {
+    NSString *sentence = [self.agentLink stateSentence];
+    if (![sentence isEqualToString:self.agentLabel.stringValue]) {
+        /* State changes are worth a line in the log: the label is pixels, and a
+         * diagnostic that exists only as pixels cannot be read after the fact. */
+        BOLog(@"agent link: %@", sentence);
+        self.agentLabel.stringValue = sentence;
+    }
+    NSString *title = self.agentLink.running ? @"End the Connection" : @"Connect an Agent";
+    if (![self.agentButton.title isEqualToString:title]) self.agentButton.title = title;
 }
 
 /* ---- window / app lifecycle ---- */

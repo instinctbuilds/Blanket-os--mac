@@ -148,6 +148,21 @@
             NSString *name = agent[@"name"];
             if ([name isKindOfClass:[NSString class]] && name.length > 0) _agentName = name;
         }
+        /* AN AGENT ON NOTHING. The listener reports an agent before it reports a
+         * guest, so "attached" with no guest at all means no OS has ever dialled:
+         * the person must not be told an agent is driving an OS that is not
+         * there. A guest entry that says the link is down is the same fact one
+         * step later - the OS was there and has gone. Both are read from the
+         * listener's answer, never inferred here. */
+        id guest = status[@"guest"];
+        if (![guest isKindOfClass:[NSDictionary class]]) {
+            _state = BOAgentStateAttachedWithoutOS;
+        } else {
+            id down = ((NSDictionary *)guest)[@"down"];
+            if ([down respondsToSelector:@selector(boolValue)] && [down boolValue]) {
+                _state = BOAgentStateOSGone;
+            }
+        }
     } else if ([s isEqualToString:@"ready"]) {
         _state = BOAgentStateReady;
     } else if ([s isEqualToString:@"dialling"]) {
@@ -174,6 +189,16 @@
     switch (_state) {
         case BOAgentStateAttached:
             return [NSString stringWithFormat:@"%@ is attached.", _agentName ?: @"An agent"];
+        case BOAgentStateAttachedWithoutOS:
+            /* An agent is on the listener and no OS has dialled. Both halves are
+             * true and the person needs both: the agent is not the thing that
+             * is missing. */
+            return [NSString stringWithFormat:@"%@ is attached, but the OS is not running.",
+                    _agentName ?: @"An agent"];
+        case BOAgentStateOSGone:
+            /* Not "off": nothing was turned off here. The OS stopped, and that is
+             * a different fact from a listener that ended while the OS dialled on. */
+            return @"Not attached. The OS has stopped.";
         case BOAgentStateReady:
             return @"Ready for an agent. Nothing is attached.";
         case BOAgentStateDialling:
