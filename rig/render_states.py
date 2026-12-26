@@ -75,13 +75,13 @@ def main():
     made = []
     if which in ("attached", "all"):
         made.append((os.path.join(out, "state-attached.png"), draw(
-            sen["Attached"].replace("%@", "Claude Code"), "End the Connection",
+            sen["Attached"].replace("%@", "Claude Code"), "Stop listening",
             "image a9bccadc851f installed earlier",
             "rendering of the window's bottom bar - the app's own strings and geometry, not a screenshot",
             os.path.join(out, "state-attached.png"))))
     if which in ("os-stopped", "all"):
         made.append((os.path.join(out, "state-os-stopped.png"), draw(
-            sen["OSGone"], "End the Connection",
+            sen["OSGone"], "Stop listening",
             "image a9bccadc851f installed earlier",
             "rendering of the window's bottom bar - the app's own strings and geometry, not a screenshot",
             os.path.join(out, "state-os-stopped.png"))))

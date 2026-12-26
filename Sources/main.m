@@ -949,8 +949,18 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
         BOLog(@"agent link: %@", sentence);
         self.agentLabel.stringValue = sentence;
     }
-    NSString *title = self.agentLink.running ? @"End the Connection" : @"Connect an Agent";
+    /* THE BUTTON FOLLOWS THE LISTENER, NEVER THE ATTACHMENT. The sentence above
+     * already says what is attached; the button says what pressing it does to
+     * the listener. "End the Connection" beside "Not attached. The OS has
+     * stopped." argued with itself in the same bar: there is no connection to
+     * end. With nothing listening the button offers to start, which is the only
+     * reading that makes sense in a state that has never had a connection. */
+    BOOL listening = self.agentLink.running;
+    NSString *title = listening ? @"Stop listening" : @"Connect an Agent";
     if (![self.agentButton.title isEqualToString:title]) self.agentButton.title = title;
+    NSString *tip = listening ? @"Stop listening for Blanket OS on this Mac"
+                              : @"Let an agent on this Mac connect to Blanket OS";
+    if (![self.agentButton.toolTip isEqualToString:tip]) self.agentButton.toolTip = tip;
 }
 
 /* ---- window / app lifecycle ---- */
