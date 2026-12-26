@@ -252,8 +252,15 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     CGFloat w = MAX(self.bounds.size.width - 48.0, 200.0);
     CGFloat y = self.bounds.size.height - 30.0;
 
+    /* EVERY LINE DRAWN HERE IS ALSO WRITTEN TO THE HOST LOG, same text, same
+     * order, as it is drawn. A diagnostic that exists only as pixels cannot be
+     * quoted: a photograph of this panel was misread three times in one night,
+     * once by 132 MB on a fault address. */
+    NSMutableString *panelLog = [NSMutableString string];
+
     NSString *title = @"Blanket OS has not drawn anything yet";
     [title drawInRect:NSMakeRect(x, y - 17.0, w, 17.0) withAttributes:head];
+    [panelLog appendFormat:@"%@\n", title];
     y -= 30.0;
 
     /* The run loop's own state first: it is true whether or not a reading has
@@ -268,13 +275,15 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
                                       options:NSStringDrawingUsesLineFragmentOrigin
                                    attributes:mono];
     [diag drawInRect:NSMakeRect(x, y - dRect.size.height, w, dRect.size.height) withAttributes:mono];
+    [panelLog appendFormat:@"%@\n", diag];
     y -= dRect.size.height + 22.0;
 
-    if (y < 60.0) return;
+    if (y < 60.0) { [self logPanel:panelLog]; return; }
 
     NSString *firstExits = [self.vm firstExitsText];
     if (firstExits.length) {
         [@"Exits to the host:" drawInRect:NSMakeRect(x, y - 13.0, w, 13.0) withAttributes:mono];
+        [panelLog appendString:@"Exits to the host:\n"];
         y -= 16.0;
         NSArray<NSString *> *exits = [firstExits componentsSeparatedByString:@"\n"];
         NSUInteger shown = 0;
@@ -282,6 +291,7 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
             if (line.length == 0) continue;
             if (shown >= 8 || y < 96.0) break;
             [line drawInRect:NSMakeRect(x, y - 12.0, w, 12.0) withAttributes:dim];
+            [panelLog appendFormat:@"%@\n", line];
             y -= 12.0;
             shown++;
         }
@@ -292,24 +302,38 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     if (hex.length) {
         NSString *hexLine = [NSString stringWithFormat:@"Last console bytes: %@", hex];
         [hexLine drawInRect:NSMakeRect(x, y - 12.0, w, 12.0) withAttributes:dim];
+        [panelLog appendFormat:@"%@\n", hexLine];
         y -= 18.0;
     }
 
-    if (y < 60.0) return;
+    if (y < 60.0) { [self logPanel:panelLog]; return; }
     NSString *console = [self.vm consoleText];
     NSString *header = console.length ? @"The guest printed:" : @"The guest has printed nothing.";
     [header drawInRect:NSMakeRect(x, y - 14.0, w, 14.0) withAttributes:mono];
+    [panelLog appendFormat:@"%@\n", header];
     y -= 20.0;
 
-    if (console.length == 0) return;
+    if (console.length == 0) { [self logPanel:panelLog]; return; }
     NSArray<NSString *> *lines = [console componentsSeparatedByString:@"\n"];
     NSUInteger from = lines.count > 18 ? lines.count - 18 : 0;
     for (NSUInteger i = from; i < lines.count && y > 34.0; i++) {
         NSString *line = lines[i];
         if (line.length == 0) continue;
         [line drawInRect:NSMakeRect(x, y - 12.0, w, 12.0) withAttributes:dim];
+        [panelLog appendFormat:@"%@\n", line];
         y -= 12.0;
     }
+    [self logPanel:panelLog];
+}
+
+/* The panel's own text, written to the host log when it changes: one record per
+ * change, one timestamp in front, and the body is exactly what was drawn. */
+- (void)logPanel:(NSString *)text {
+    static NSString *last = nil;
+    if (text.length == 0) return;
+    if (last != nil && [last isEqualToString:text]) return;
+    last = [text copy];
+    BOLog(@"panel (as drawn):\n%@", text);
 }
 
 - (NSPoint)guestPointForEvent:(NSEvent *)event {

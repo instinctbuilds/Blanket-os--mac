@@ -317,6 +317,10 @@ void BOLog(NSString *format, ...) {
     uint64_t _exitLogged;
     NSMutableArray *_exitTail;
     NSString *_lastExit;
+    /* The guest console line being collected, byte by byte, until a terminator
+     * arrives. Without this the log only captured a line when the guest
+     * happened to send a bare CR before the LF. */
+    NSMutableData *_guestLine;
     /* The guest's own stack pointer, read from the vCPU while it is stopped -
      * the same way the PC is read. On a stop it is the SP at the stop call, and
      * if a fault was nested it is the handler's stack, which is the difference
@@ -941,11 +945,26 @@ regfail:
             if (_console.length >= 65536) [_console replaceBytesInRange:NSMakeRange(0, 32768) withBytes:NULL length:0];
             [_console appendBytes:&ch length:1];
             [_inputLock unlock];
+            /* ONE COMPLETE LINE, THEN THE LOG. The old code looked for the last
+             * newline in the whole console AFTER appending this one, so the text
+             * it took was always empty and a guest line reached the log only
+             * when a bare CR arrived first. That is why one boot's log carried
+             * seventeen guest lines and the next carried none. */
+            [_inputLock lock];
+            if (_guestLine == nil) _guestLine = [NSMutableData data];
+            NSString *complete = nil;
             if (ch == '\n' || ch == '\r') {
-                NSString *s = [self consoleText];
-                NSRange lastNL = [s rangeOfString:@"\n" options:NSBackwardsSearch];
-                NSString *line = (lastNL.location == NSNotFound) ? s : [s substringFromIndex:lastNL.location + 1];
-                if (line.length) BOAppendToFile(BOGuestLogPath(), [line stringByAppendingString:@"\n"]);
+                if (_guestLine.length > 0) {
+                    complete = [[NSString alloc] initWithData:_guestLine encoding:NSUTF8StringEncoding];
+                    [_guestLine setLength:0];
+                }
+            } else {
+                [_guestLine appendBytes:&ch length:1];
+                if (_guestLine.length > 8192) [_guestLine setLength:0];
+            }
+            [_inputLock unlock];
+            if (complete.length > 0) {
+                BOAppendToFile(BOGuestLogPath(), [complete stringByAppendingString:@"\n"]);
             }
             break;
         }
@@ -1348,6 +1367,15 @@ regfail:
     }
     _running = NO;
     _stopRequested = YES;
+    {
+        /* A guest that stops mid-line still said something. */
+        [_inputLock lock];
+        NSString *tail = (_guestLine.length > 0)
+            ? [[NSString alloc] initWithData:_guestLine encoding:NSUTF8StringEncoding] : nil;
+        if (tail.length > 0) [_guestLine setLength:0];
+        [_inputLock unlock];
+        if (tail.length > 0) BOAppendToFile(BOGuestLogPath(), [tail stringByAppendingString:@"\n"]);
+    }
     [self snapshotFramebuffer];
     BOLog(@"vCPU run loop left");
     /* One last redraw. Without it the window keeps the picture from the last

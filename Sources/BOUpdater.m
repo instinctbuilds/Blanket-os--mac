@@ -75,9 +75,29 @@ static NSString *const kBOStateFileName = @"installed.json";
     if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:error]) return NO;
     NSString *target = [self installedImagePath];
     NSString *temp = [target stringByAppendingString:@".download"];
+    NSString *previous = [target stringByAppendingString:@".previous"];
+    /* The new bytes go beside the old ones first, so a failed write costs
+     * nothing. Then the old image is RENAMED, not deleted: if the new one
+     * installs and does not boot, the way back is one rename, not a download.
+     * Deleting it first was the one way this could leave him with no OS. */
     if (![data writeToFile:temp options:NSDataWritingAtomic error:error]) return NO;
-    if ([fm fileExistsAtPath:target]) [fm removeItemAtPath:target error:NULL];
-    if (![fm moveItemAtPath:temp toPath:target error:error]) return NO;
+    [fm removeItemAtPath:previous error:NULL];   /* an older previous is stale */
+    if ([fm fileExistsAtPath:target]) {
+        if (![fm moveItemAtPath:target toPath:previous error:error]) {
+            [fm removeItemAtPath:temp error:NULL];
+            if (error && *error == nil) {
+                *error = BOMakeError(BOUpdaterErrorInstall,
+                    @"Could not set the current image aside, so nothing was replaced.");
+            }
+            return NO;
+        }
+    }
+    if (![fm moveItemAtPath:temp toPath:target error:error]) {
+        /* Put the old one back before returning: the same rule the app bundle
+         * uses in BOAppUpdate.m, in the same shape. */
+        [fm moveItemAtPath:previous toPath:target error:NULL];
+        return NO;
+    }
     NSDictionary *state = @{
         @"build": @(build),
         @"version": version ?: @"",
@@ -88,6 +108,46 @@ static NSString *const kBOStateFileName = @"installed.json";
     [stateData writeToFile:[self statePath] atomically:YES];
     BOLog(@"installed image %@ digest %@ build %llu", target, hex, build);
     return YES;
+}
+
++ (NSString *)previousImagePath {
+    return [[self installedImagePath] stringByAppendingString:@".previous"];
+}
+
++ (BOOL)hasPreviousImage {
+    return [[NSFileManager defaultManager] fileExistsAtPath:[self previousImagePath]];
+}
+
++ (BOOL)restorePreviousImage:(NSError **)error {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *target = [self installedImagePath];
+    NSString *previous = [self previousImagePath];
+    if (![fm fileExistsAtPath:previous]) {
+        if (error) *error = BOMakeError(BOUpdaterErrorInstall,
+            @"There is no previous image to go back to.");
+        return NO;
+    }
+    NSString *failed = [target stringByAppendingString:@".failed"];
+    [fm removeItemAtPath:failed error:NULL];
+    if ([fm fileExistsAtPath:target]) [fm moveItemAtPath:target toPath:failed error:NULL];
+    if (![fm moveItemAtPath:previous toPath:target error:error]) {
+        [fm moveItemAtPath:failed toPath:target error:NULL];
+        return NO;
+    }
+    /* The record described the image that just failed. Removing it makes the
+     * installed build unknown rather than wrong, and an unknown build never
+     * refuses an update - so pressing Update again re-offers the new one. */
+    [fm removeItemAtPath:[self statePath] error:NULL];
+    BOLog(@"restored the previous image at %@", target);
+    return YES;
+}
+
++ (void)discardPreviousImage {
+    NSString *previous = [self previousImagePath];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:previous]) {
+        [[NSFileManager defaultManager] removeItemAtPath:previous error:NULL];
+        BOLog(@"discarded the previous image at %@: the new one has drawn a frame", previous);
+    }
 }
 
 + (NSString *)manifestURLString {
