@@ -12,6 +12,7 @@
 #import "BOVM.h"
 #import "BOUpdater.h"
 #import "BOAppUpdate.h"
+#import "BOAgentLink.h"
 
 /* macOS virtual key code -> the Set1-derived code the guest maps. US layout.
  * 0 means this key has no guest equivalent. */
@@ -480,6 +481,12 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 /* Shown only when a boot has produced no frame and an older image is still on
  * disk. One press, one rename, no download. */
 @property (nonatomic, strong) NSButton *restoreButton;
+/* THE CONNECTION HE ASKED FOR. The button starts and ends the listener; the
+ * label is the listener's own answer, never the app's guess. */
+@property (nonatomic, strong) BOAgentLink *agentLink;
+@property (nonatomic, strong) NSButton *agentButton;
+@property (nonatomic, strong) NSTextField *agentLabel;
+@property (nonatomic, strong) NSTimer *agentTimer;
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSMutableString *consoleTail;
 @property (nonatomic, assign) NSEventModifierFlags lastFlags;
@@ -517,6 +524,23 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     /* The button is always visible: it is the point of the app. With no update
      * source packaged in, it says so plainly instead of disappearing. */
     [self.view addSubview:self.updateButton];
+
+    /* THE CONNECTION, in the window's own bottom bar: one button, one line of
+     * text, the same treatment as the update status. No new surface. */
+    self.agentLink = [[BOAgentLink alloc] init];
+    self.agentButton = [NSButton buttonWithTitle:@"Connect an Agent" target:self action:@selector(toggleAgentConnection:)];
+    self.agentButton.bezelStyle = NSBezelStyleRounded;
+    self.agentButton.frame = NSMakeRect(contentRect.size.width - 244, 10, 142, 24);
+    self.agentButton.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+    self.agentButton.toolTip = @"Let an agent on this Mac connect to Blanket OS";
+    [self.view addSubview:self.agentButton];
+
+    self.agentLabel = [NSTextField labelWithString:@"Not attached. The OS keeps trying; nothing is listening."];
+    self.agentLabel.textColor = [NSColor colorWithCalibratedWhite:0.72 alpha:1.0];
+    self.agentLabel.font = [NSFont systemFontOfSize:11];
+    self.agentLabel.frame = NSMakeRect(10, 32, contentRect.size.width - 250, 16);
+    self.agentLabel.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+    [self.view addSubview:self.agentLabel];
 
     self.statusLabel = [NSTextField labelWithString:@""];
     self.statusLabel.textColor = [NSColor whiteColor];
@@ -728,6 +752,15 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.vm = vm;
             self.view.vm = vm;
+            /* The OS dials out from boot and does not wait, so the listener goes
+             * up with the machine rather than after the person presses. */
+            NSString *agentWhy = nil;
+            if ([self.agentLink startWithError:&agentWhy]) {
+                [self startAgentTimerIfNeeded];
+            } else {
+                BOLog(@"agent link: not started with the VM: %@", agentWhy ?: @"unknown");
+            }
+            [self refreshAgentLine];
             self.view.showsDropHint = NO;
             [self.view refresh];
             [self.window makeFirstResponder:self.view];
@@ -866,6 +899,8 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void)note;
+    [self.agentTimer invalidate];
+    [self.agentLink endConnection];
     [self shutdown];
 }
 
