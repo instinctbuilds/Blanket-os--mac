@@ -28,7 +28,11 @@ Needs Apple's Command Line Tools. Nothing else.
     ./build-app.sh --out ~/Applications
 
 The workflow in `.github/workflows/macapp.yml` does the same thing on GitHub's
-`macos-15` Apple Silicon runner and attaches the zipped app to a release.
+`macos-15` Apple Silicon runner. A push builds the app and keeps the disk image
+as a workflow artifact; it publishes nothing. A release is created only when
+the workflow is started by hand and asked for one:
+
+    gh workflow run macapp.yml -f publish=true
 
 ## Requirements
 

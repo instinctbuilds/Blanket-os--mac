@@ -1,8 +1,14 @@
 name: Blanket OS Mac app
 
 # Builds Blanket OS.app on GitHub's Apple Silicon runner, signs it ad-hoc with
-# the hypervisor entitlement, puts it in a disk image and attaches that to a
-# release. Release assets on a public repository download without signing in.
+# the hypervisor entitlement and puts it in a disk image.
+#
+# PUBLISHING IS DELIBERATE, NOT A CONSEQUENCE OF PUSHING. A push to main builds
+# and keeps the disk image as a workflow artifact, which is what confirms a
+# compile; it publishes nothing. A release is created only when this workflow is
+# started by hand with `publish` set, so a compile can be confirmed any number
+# of times without a release existing. Release assets on a public repository
+# download without signing in.
 #
 # The default system image is NOT in this repository. It is fetched from the
 # manifest the app itself carries (Contents/Resources/UpdateConfig.plist ->
@@ -14,6 +20,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish this build as a release (macapp-<run number>)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -176,6 +187,8 @@ jobs:
           if-no-files-found: error
 
       - name: Publish a release
+        # Only when a person asked for it by hand: `gh workflow run macapp.yml -f publish=true`.
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ steps.report.outputs.image_digest }}
