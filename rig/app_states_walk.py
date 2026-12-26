@@ -46,19 +46,39 @@ def app_sentences():
 
 
 def render(status, sentences, fallback):
-    """-poll + -stateSentence, for a listener that answered (or did not)."""
+    """-poll + -stateSentence, for a listener that answered (or did not).
+
+    The app's mapping, as main set it out: guest_ever and guest.link decide the OS half, and an
+    agent's presence only decides the agent half. guest_ever false with no agent is still waiting;
+    guest_ever false with an agent on is an OS that has never run; guest_ever true with the link down
+    is an OS that stopped, agent or no agent.
+    """
     if status is None:
         return sentences.get("Off", "(no sentence)"), "off"
     st = status.get("state")
+    guest = status.get("guest")
+    guest = guest if isinstance(guest, dict) else None
+    ever = status.get("guest_ever")
+    who = ((status.get("agent") or {}) or {}).get("name") or fallback
+    if isinstance(ever, bool):
+        if not ever:
+            if st == "attached":
+                return (sentences["AttachedWithoutOS"].replace("%@", who),
+                        "attached, no OS has ever dialled")
+            return sentences["Waiting"], "no OS has ever dialled"
+        if (guest or {}).get("link") == "down":
+            return sentences["OSGone"], "OS dialled, link down"
+        if st == "attached":
+            return sentences["Attached"].replace("%@", who), "attached"
+        if st == "ready":
+            return sentences["Ready"], "ready"
+        if st == "dialling":
+            return sentences["Dialling"], "dialling"
+        return sentences["Waiting"], "waiting"
+    # A listener with no fields at all: the app falls back to what it can see.
     if st == "attached":
-        who = ((status.get("agent") or {}) or {}).get("name") or fallback
-        guest = status.get("guest")
-        ever = status.get("guest_ever")
-        guest_ever = ever if isinstance(ever, bool) else isinstance(guest, dict)
-        if not guest_ever:
-            return sentences["AttachedWithoutOS"].replace("%@", who), "attached, no OS has dialled"
-        if isinstance(guest, dict) and guest.get("link") == "down":
-            return sentences["OSGone"], "attached, guest link down"
+        if guest is None:
+            return sentences["AttachedWithoutOS"].replace("%@", who), "attached, no guest entry"
         return sentences["Attached"].replace("%@", who), "attached"
     if st == "ready":
         return sentences["Ready"], "ready"
@@ -216,7 +236,8 @@ def main():
                     break
                 time.sleep(0.1)
             s = socket.create_connection(("127.0.0.1", a2), timeout=3.0)
-            s.sendall(b"agent Claude-Code 1.0.0\n")
+            # The announce line the current see_mcp.py sends: JSON, the client's own name, spaces and all.
+            s.sendall(b'agent {"name": "Claude Code", "version": "1.0.0"}\n')
             s.recv(4096)
             st = wait_state(ctl2, "attached")
             sentence, named = render(st, sentences, fallback)
@@ -237,6 +258,48 @@ def main():
             os.unlink(ctl)
         except OSError:
             pass
+
+    # THE OS DIALS AND STOPS WITH NO AGENT ON. The waiting sentence must not survive this: once the
+    # OS has dialled, the app never says "waiting" again, whatever the agent is doing.
+    print()
+    print("third pass: the OS dialled and stopped, no agent on")
+    ctl3 = os.path.join(tmp, "connect3.sock")
+    g3, a3 = base + 20, base + 21
+    broker3 = subprocess.Popen(
+        [PY, os.path.join(APP, "tools", "see", "see_broker.py"),
+         "--guest-port", str(g3), "--agent-port", str(a3), "--quiet",
+         "--control-socket", ctl3],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stub3 = None
+    try:
+        for _ in range(50):
+            if os.path.exists(ctl3):
+                break
+            time.sleep(0.1)
+        st = control(ctl3, "status")
+        sentence, named = render(st, sentences, fallback)
+        steps.append(("7. listener up, nothing ever dialled", named, st, sentence))
+        print("%-46s -> %r" % ("7. nothing has ever dialled", sentence))
+        stub3 = subprocess.Popen([PY, os.path.join(APP, "rig", "see_guest_stub.py"),
+                                  "--port", str(g3), "--greet"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_state(ctl3, "ready")
+        stub3.terminate()
+        stub3.wait(timeout=5)
+        stub3 = None
+        for _ in range(15):
+            st = control(ctl3, "status")
+            if ((st.get("guest") or {}).get("link")) == "down":
+                break
+            time.sleep(0.2)
+        sentence, named = render(st, sentences, fallback)
+        steps.append(("8. the OS dialled and stopped, no agent", named, st, sentence))
+        print("%-46s -> %r" % ("8. the OS dialled and stopped, no agent", sentence))
+    finally:
+        if stub3 is not None and stub3.poll() is None:
+            stub3.terminate()
+        control(ctl3, "stop")
+        broker3.wait(timeout=5)
 
     # THE HALF THE LISTENER IN THIS TREE CANNOT SAY. Only runs when the listener here is the older
     # one: it feeds the app's mapping the status line the connection lane's listener sends, so the

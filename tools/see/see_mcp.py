@@ -194,7 +194,10 @@ def main(argv=None):
             who = (info.get("name") or "").strip() or "an agent"
             ver = (info.get("version") or "").strip()
             try:
-                srv.attach().link.request("agent %s %s" % (who.replace(" ", "-"), ver or "-"))
+                # VERBATIM, SPACES AND ALL: the listener parses this as JSON, because a name the
+                # listener edits is not the agent's name.
+                import json as _json
+                srv.attach().link.request("agent " + _json.dumps({"name": who, "version": ver}))
             except Exception:
                 pass          # the announce is a courtesy: a listener that does not know the line must
                               # not stop the tool from working

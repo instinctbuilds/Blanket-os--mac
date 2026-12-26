@@ -32,7 +32,7 @@ usage:
   then:  see_client.py --connect 127.0.0.1:7719 describe
          see_client.py --connect 127.0.0.1:7719 status
 """
-import argparse, json, os, socket, sys, threading, time
+import argparse, json, os, select, socket, sys, threading, time
 
 TERM = b"."
 
@@ -237,9 +237,25 @@ class Broker:
                 if not line.strip():
                     continue
                 if line.strip().startswith("agent "):
-                    parts = line.strip().split(None, 2)
-                    name = parts[1] if len(parts) > 1 else "an agent"
-                    ver = parts[2] if len(parts) > 2 else ""
+                    # THE NAME IS THE AGENT'S OWN, VERBATIM (2026-12-26). This line used to be split on
+                    # spaces, so a clientInfo of "Claude Code" had to be sent with the space replaced -
+                    # the listener editing the name it was told. The announce carries JSON now, so a
+                    # name with spaces arrives as it was given, and the plain form is still accepted.
+                    rest = line.strip()[6:].strip()
+                    name, ver = "", ""
+                    if rest.startswith("{"):
+                        try:
+                            j = json.loads(rest)
+                            name = str(j.get("name") or "")
+                            ver = str(j.get("version") or "")
+                        except ValueError:
+                            pass
+                    if not name:
+                        parts = rest.split(None, 1)
+                        name = parts[0] if parts else "an agent"
+                        ver = parts[1] if len(parts) > 1 else ""
+                    if not name:
+                        name = "an agent"
                     with self.agents_lock:
                         self.agents[id(conn)] = {"name": name, "version": ver,
                                                  "since": time.time(),
@@ -345,6 +361,31 @@ class Broker:
                    ("yes " + (self.greeting.splitlines()[0][:60] if self.greeting else "")) if self.greeting else "no",
                    len(who), att))
 
+    def _link_state(self, g):
+        """IS THE GUEST STILL THERE, ASKED NOW RATHER THAN REMEMBERED (2026-12-26, connect-flow row).
+        The link used to be discovered dead only when a request failed, so a state() between the drop
+        and the next request said "attached" about an OS that was gone - and the app, which owns no
+        fact about the guest, had no way to tell. select() says whether the socket is readable; a
+        readable socket whose peek returns nothing is EOF, which is the peer closing. Nothing is
+        consumed, so a real answer waiting for its reader is untouched.
+        THE LIMIT, stated: a peer that vanishes without closing (a machine killed mid-connection)
+        reads as alive here. Telling that apart needs a keepalive, and a field that says "up" for it
+        is the same overclaim this method exists to remove - so it says "up" only for a socket that
+        has neither closed nor failed, and the app draws what it is given."""
+        if g.down:
+            return "down"
+        try:
+            r, _, _ = select.select([g.s], [], [], 0)
+            if not r:
+                return "up"
+            if g.s.recv(1, socket.MSG_PEEK):
+                return "up"          # bytes waiting: the peer is there
+        except OSError:
+            g.down = True
+            return "down"
+        g.down = True
+        return "down"
+
     def state(self):
         """WHAT THE APP SHOWS (2026-12-26, connect-flow row). Four states and no more, because each one
         is a different thing to tell a person:
@@ -358,11 +399,14 @@ class Broker:
             g = self.guest
         with self.agents_lock:
             who = list(self.agents.values())
+        link = None
+        if g is not None:
+            link = self._link_state(g)
         if who:
             st = "attached"
-        elif g is None:
+        elif g is None or link == "down":
             st = "waiting"
-        elif not self.ready or g.down:
+        elif not self.ready:
             st = "dialling"
         else:
             st = "ready"
@@ -372,7 +416,9 @@ class Broker:
                            "since": round(who[0]["since"], 1), "peer": who[0]["peer"]} if who else None),
                 "guest": (None if g is None else {"peer": "%s:%d" % (g.peer[0], g.peer[1]),
                                                   "up_for": round(time.time() - g.connected_at, 1),
-                                                  "requests": g.requests}),
+                                                  "requests": g.requests,
+                                                  "link": link}),
+                "guest_ever": self.dials > 0,
                 "dials": self.dials}
 
     def control_server(self):

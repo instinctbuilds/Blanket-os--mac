@@ -163,18 +163,23 @@
          * used to say. What the field cannot see is a peer that vanished without
          * closing, so neither sentence claims more than a closed link. */
         NSDictionary *guest = status[@"guest"];
+        NSString *link = ([guest isKindOfClass:[NSDictionary class]] &&
+                          [guest[@"link"] isKindOfClass:[NSString class]]) ? guest[@"link"] : nil;
         id ever = status[@"guest_ever"];
-        BOOL guestEver = YES;
         if ([ever respondsToSelector:@selector(boolValue)]) {
-            guestEver = [ever boolValue];
-        } else if (![guest isKindOfClass:[NSDictionary class]]) {
-            guestEver = NO;      /* an older listener: no field, and no guest entry either */
-        }
-        if (!guestEver) {
-            _state = BOAgentStateAttachedWithoutOS;
-        } else if ([guest isKindOfClass:[NSDictionary class]] &&
-                   [guest[@"link"] isEqualToString:@"down"]) {
-            _state = BOAgentStateOSGone;
+            if (![ever boolValue]) {
+                /* Nothing has ever dialled. With an agent on, that is an OS that has
+                 * never run; without one it is still waiting for it. */
+                if (_state == BOAgentStateAttached) _state = BOAgentStateAttachedWithoutOS;
+            } else if ([link isEqualToString:@"down"]) {
+                /* It dialled, and the link it had is gone. True whether or not an agent
+                 * is on, so the waiting sentence keeps exactly one meaning: no OS has
+                 * ever dialled. */
+                _state = BOAgentStateOSGone;
+            }
+        } else if (_state == BOAgentStateAttached &&
+                   ![guest isKindOfClass:[NSDictionary class]]) {
+            _state = BOAgentStateAttachedWithoutOS;   /* an older listener, and no guest entry */
         }
     } else if ([s isEqualToString:@"ready"]) {
         _state = BOAgentStateReady;
