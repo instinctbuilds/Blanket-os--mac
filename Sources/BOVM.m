@@ -964,7 +964,14 @@ regfail:
             }
             [_inputLock unlock];
             if (complete.length > 0) {
+                /* THE HOST LOG CARRIES IT TOO, AS IT ARRIVES. These lines have reached the
+                 * guest log since the line buffer went in, but the host log only ever saw
+                 * them inside the "has not drawn anything yet" panel, which is written when
+                 * the view is redrawn and its text has changed. A boot that never redrew
+                 * logged the console nowhere, and the crash record was a photograph. Same
+                 * line, same order, at the moment it arrives, whatever the window is doing. */
                 BOAppendToFile(BOGuestLogPath(), [complete stringByAppendingString:@"\n"]);
+                BOLog(@"guest: %@", complete);
             }
             break;
         }
@@ -1374,7 +1381,10 @@ regfail:
             ? [[NSString alloc] initWithData:_guestLine encoding:NSUTF8StringEncoding] : nil;
         if (tail.length > 0) [_guestLine setLength:0];
         [_inputLock unlock];
-        if (tail.length > 0) BOAppendToFile(BOGuestLogPath(), [tail stringByAppendingString:@"\n"]);
+        if (tail.length > 0) {
+            BOAppendToFile(BOGuestLogPath(), [tail stringByAppendingString:@"\n"]);
+            BOLog(@"guest (no terminator): %@", tail);
+        }
     }
     [self snapshotFramebuffer];
     BOLog(@"vCPU run loop left");
