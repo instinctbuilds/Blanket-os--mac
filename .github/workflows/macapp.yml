@@ -19,6 +19,10 @@ name: Blanket OS Mac app
 on:
   push:
     branches: [main]
+    # A TAG IS A DELIBERATE ACT TOO: pushing one named publish-* builds and
+    # publishes, which is the way to publish when the person dispatching cannot
+    # (a token without the workflow scope cannot start a dispatch).
+    tags: ['publish-*']
   workflow_dispatch:
     inputs:
       publish:
@@ -188,7 +192,7 @@ jobs:
 
       - name: Publish a release
         # Only when a person asked for it by hand: `gh workflow run macapp.yml -f publish=true`.
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) || startsWith(github.ref, 'refs/tags/publish-') }}
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ steps.report.outputs.image_digest }}
