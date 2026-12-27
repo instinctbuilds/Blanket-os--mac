@@ -69,6 +69,13 @@ fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "UpdateConfig.plist" "$APP/Contents/Resources/UpdateConfig.plist"
 
+# THE AGENT CONNECTION'S LISTENER. It is the Mac half of the connection: the OS
+# dials out from boot, and this is what an agent connects to. It goes inside the
+# bundle so the app can start it without anything installed beside it.
+mkdir -p "$APP/Contents/Resources/see"
+cp "tools/see/see_broker.py" "$APP/Contents/Resources/see/see_broker.py"
+echo "== build-app: connection listener $(shasum -a 256 "$APP/Contents/Resources/see/see_broker.py" | cut -d' ' -f1)"
+
 # The default image, if one was handed in. It goes in before codesign so the
 # seal covers it; adding it afterwards would break _CodeResources.
 if [ -n "$IMAGE" ]; then
@@ -85,7 +92,7 @@ set -x
     -DBLANKET_BUILD_COMMIT=\"${BLANKET_BUILD_COMMIT:-unknown}\" \
     -framework Cocoa -framework Hypervisor \
     -o "$APP/Contents/MacOS/BlanketOS" \
-    Sources/main.m Sources/BOVM.m Sources/BOUpdater.m Sources/BOAppUpdate.m
+    Sources/main.m Sources/BOVM.m Sources/BOUpdater.m Sources/BOAppUpdate.m Sources/BOAgentLink.m
 set +x
 
 echo "== build-app: signing ad-hoc with the hypervisor entitlement"
