@@ -12,7 +12,6 @@
 #import "BOVM.h"
 #import "BOUpdater.h"
 #import "BOAppUpdate.h"
-#import "BOAgentLink.h"
 
 /* macOS virtual key code -> the Set1-derived code the guest maps. US layout.
  * 0 means this key has no guest equivalent. */
@@ -481,16 +480,9 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 /* Shown only when a boot has produced no frame and an older image is still on
  * disk. One press, one rename, no download. */
 @property (nonatomic, strong) NSButton *restoreButton;
-/* THE CONNECTION HE ASKED FOR. The button starts and ends the listener; the
- * label is the listener's own answer, never the app's guess. */
-@property (nonatomic, strong) BOAgentLink *agentLink;
-@property (nonatomic, strong) NSButton *agentButton;
-@property (nonatomic, strong) NSTextField *agentLabel;
-@property (nonatomic, strong) NSTimer *agentTimer;
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSMutableString *consoleTail;
 @property (nonatomic, assign) NSEventModifierFlags lastFlags;
-@property (nonatomic, assign) BOOL agentPolling;
 @property (nonatomic, assign) BOOL shuttingDown;
 @end
 
@@ -525,23 +517,6 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     /* The button is always visible: it is the point of the app. With no update
      * source packaged in, it says so plainly instead of disappearing. */
     [self.view addSubview:self.updateButton];
-
-    /* THE CONNECTION, in the window's own bottom bar: one button, one line of
-     * text, the same treatment as the update status. No new surface. */
-    self.agentLink = [[BOAgentLink alloc] init];
-    self.agentButton = [NSButton buttonWithTitle:@"Connect an Agent" target:self action:@selector(toggleAgentConnection:)];
-    self.agentButton.bezelStyle = NSBezelStyleRounded;
-    self.agentButton.frame = NSMakeRect(contentRect.size.width - 244, 10, 142, 24);
-    self.agentButton.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
-    self.agentButton.toolTip = @"Let an agent on this Mac connect to Blanket OS";
-    [self.view addSubview:self.agentButton];
-
-    self.agentLabel = [NSTextField labelWithString:@"Not attached. The OS keeps trying; nothing is listening."];
-    self.agentLabel.textColor = [NSColor colorWithCalibratedWhite:0.72 alpha:1.0];
-    self.agentLabel.font = [NSFont systemFontOfSize:11];
-    self.agentLabel.frame = NSMakeRect(10, 32, contentRect.size.width - 250, 16);
-    self.agentLabel.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
-    [self.view addSubview:self.agentLabel];
 
     self.statusLabel = [NSTextField labelWithString:@""];
     self.statusLabel.textColor = [NSColor whiteColor];
@@ -753,15 +728,6 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.vm = vm;
             self.view.vm = vm;
-            /* The OS dials out from boot and does not wait, so the listener goes
-             * up with the machine rather than after the person presses. */
-            NSString *agentWhy = nil;
-            if ([self.agentLink startWithError:&agentWhy]) {
-                [self startAgentTimerIfNeeded];
-            } else {
-                BOLog(@"agent link: not started with the VM: %@", agentWhy ?: @"unknown");
-            }
-            [self refreshAgentLine];
             self.view.showsDropHint = NO;
             [self.view refresh];
             [self.window makeFirstResponder:self.view];
@@ -887,82 +853,6 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
     }];
 }
 
-/* ---- the agent connection ---- */
-/* One press starts or ends the listener. Nothing here decides whether an agent
- * is attached: the button only owns the listener's life, and the line under it
- * is the listener's own answer. */
-- (void)toggleAgentConnection:(id)sender {
-    (void)sender;
-    if (self.agentLink.running) {
-        [self.agentLink endConnection];
-        [self.agentTimer invalidate];
-        self.agentTimer = nil;
-    } else {
-        NSString *why = nil;
-        if ([self.agentLink startWithError:&why]) {
-            [self startAgentTimerIfNeeded];
-        } else {
-            BOLog(@"agent link: the button could not start the listener: %@", why ?: @"unknown");
-        }
-    }
-    [self refreshAgentLine];
-}
-
-- (void)startAgentTimerIfNeeded {
-    if (self.agentTimer != nil) return;
-    self.agentTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                       target:self
-                                                     selector:@selector(agentTick:)
-                                                     userInfo:nil
-                                                      repeats:YES];
-    self.agentTimer.tolerance = 0.2;
-}
-
-/* The status read is blocking, so it goes off the main thread and the answer
- * comes back to the label on the main one. One read in flight at a time: a
- * listener that stops answering must not queue up reads behind it. */
-- (void)agentTick:(NSTimer *)timer {
-    (void)timer;
-    if (self.agentPolling) return;
-    if (!self.agentLink.running) {
-        [self.agentTimer invalidate];
-        self.agentTimer = nil;
-        [self refreshAgentLine];
-        return;
-    }
-    self.agentPolling = YES;
-    BOAgentLink *link = self.agentLink;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        [link poll];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.agentPolling = NO;
-            [self refreshAgentLine];
-        });
-    });
-}
-
-- (void)refreshAgentLine {
-    NSString *sentence = [self.agentLink stateSentence];
-    if (![sentence isEqualToString:self.agentLabel.stringValue]) {
-        /* State changes are worth a line in the log: the label is pixels, and a
-         * diagnostic that exists only as pixels cannot be read after the fact. */
-        BOLog(@"agent link: %@", sentence);
-        self.agentLabel.stringValue = sentence;
-    }
-    /* THE BUTTON FOLLOWS THE LISTENER, NEVER THE ATTACHMENT. The sentence above
-     * already says what is attached; the button says what pressing it does to
-     * the listener. "End the Connection" beside "Not attached. The OS has
-     * stopped." argued with itself in the same bar: there is no connection to
-     * end. With nothing listening the button offers to start, which is the only
-     * reading that makes sense in a state that has never had a connection. */
-    BOOL listening = self.agentLink.running;
-    NSString *title = listening ? @"Stop listening" : @"Connect an Agent";
-    if (![self.agentButton.title isEqualToString:title]) self.agentButton.title = title;
-    NSString *tip = listening ? @"Stop listening for Blanket OS on this Mac"
-                              : @"Let an agent on this Mac connect to Blanket OS";
-    if (![self.agentButton.toolTip isEqualToString:tip]) self.agentButton.toolTip = tip;
-}
-
 /* ---- window / app lifecycle ---- */
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
     (void)app;
@@ -976,8 +866,6 @@ static uint16_t BOEventCodeForMacKey(unsigned short kc) {
 
 - (void)applicationWillTerminate:(NSNotification *)note {
     (void)note;
-    [self.agentTimer invalidate];
-    [self.agentLink endConnection];
     [self shutdown];
 }
 
